@@ -227,6 +227,66 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+async function postUploadPayload(payload: {
+  filename: string;
+  mimeType: string;
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  driveFileId?: string;
+  source?: string;
+}): Promise<UploadedSitePhoto> {
+  const CHUNK_THRESHOLD = 600_000;
+  const CHUNK_SIZE = 450_000;
+  const { dataUrl, ...meta } = payload;
+
+  if (dataUrl.length > CHUNK_THRESHOLD) {
+    const uploadId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `up_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const totalChunks = Math.ceil(dataUrl.length / CHUNK_SIZE);
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const chunk = dataUrl.slice(chunkIndex * CHUNK_SIZE, (chunkIndex + 1) * CHUNK_SIZE);
+      const body =
+        chunkIndex === 0
+          ? { ...meta, uploadId, chunkIndex, totalChunks, chunk }
+          : { uploadId, chunkIndex, totalChunks, chunk };
+
+      const res = await fetch("/api/site-media/upload-chunk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+      if (res.status === 404 && chunkIndex === 0) {
+        break;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.message || `Failed to upload ${payload.filename} (${res.status})`);
+      }
+
+      if (chunkIndex === totalChunks - 1) {
+        return data as UploadedSitePhoto;
+      }
+    }
+  }
+
+  const res = await fetch("/api/site-media/upload", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err?.message || `Failed to upload ${payload.filename} (${res.status})`);
+  }
+  return (await res.json()) as UploadedSitePhoto;
+}
+
 async function prepareUploadPayload(file: File): Promise<{
   filename: string;
   mimeType: string;
@@ -427,26 +487,19 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
       for (const item of backups) {
         try {
           const dataUrl = await blobToDataUrl(item.blob);
-          const res = await fetch("/api/site-media/upload", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              filename: item.name,
-              mimeType: item.mimeType || "image/jpeg",
-              dataUrl,
-              width: item.width,
-              height: item.height,
-              driveFileId: item.driveFileId,
-              source: item.source,
-            }),
+          const saved = await postUploadPayload({
+            filename: item.name,
+            mimeType: item.mimeType || "image/jpeg",
+            dataUrl,
+            width: item.width,
+            height: item.height,
+            driveFileId: item.driveFileId,
+            source: item.source,
           });
-          if (res.ok) {
-            const saved: UploadedSitePhoto = await res.json();
-            restored.push(saved);
-            setUploadedPhotos((prev) =>
-              prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
-            );
-          }
+          restored.push(saved);
+          setUploadedPhotos((prev) =>
+            prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
+          );
         } catch {
           // continue restoring remaining items
         }
@@ -459,7 +512,12 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
           driveFileId: u.driveFileId,
           uploadId: u.id,
           publicUrl: u.url,
-          name: u.name,
+          name: u.identifiedTitle || u.name,
+          identifiedTitle: u.identifiedTitle,
+          aiCategory: u.aiCategory,
+          aiLocation: u.aiLocation,
+          aiSummary: u.aiSummary,
+          matchedSlotKey: u.matchedSlotKey,
           mimeType: u.mimeType,
           sizeBytes: u.sizeBytes,
           width: u.width,
@@ -468,7 +526,17 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
           resolutionTier: u.resolutionTier,
           orientation: u.orientation,
         }));
-        await autoAssignRef.current?.(unifiedRestored);
+        const refreshed = await fetch("/api/site-media").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        if (refreshed?.slotAssignments && Object.keys(refreshed.slotAssignments).length > 0) {
+          setSlotAssignments(refreshed.slotAssignments);
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(refreshed.slotAssignments));
+          } catch {
+            // ignore
+          }
+        } else {
+          await autoAssignRef.current?.(unifiedRestored);
+        }
         invalidateStoryCaches();
       }
     } catch {
@@ -750,22 +818,16 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
           const item = pendingBackups[i];
           try {
             const dataUrl = await blobToDataUrl(item.blob);
-            const res = await fetch("/api/site-media/upload", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                filename: item.name,
-                mimeType: item.mimeType || "image/jpeg",
-                dataUrl,
-                width: item.width,
-                height: item.height,
-                driveFileId: item.driveFileId,
-                source: item.source,
-              }),
+            await postUploadPayload({
+              filename: item.name,
+              mimeType: item.mimeType || "image/jpeg",
+              dataUrl,
+              width: item.width,
+              height: item.height,
+              driveFileId: item.driveFileId,
+              source: item.source,
             });
-            if (res.ok) {
-              syncedCount++;
-            }
+            syncedCount++;
           } catch {
             // continue syncing remaining backup photos
           } finally {
@@ -842,36 +904,29 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
                 height: item.height,
               }));
 
-              const res = await fetch("/api/site-media/upload", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  ...payload,
-                  width: payload.width || item.width,
-                  height: payload.height || item.height,
-                  driveFileId: item.id,
-                  source: "drive",
-                }),
+              const saved = await postUploadPayload({
+                ...payload,
+                width: payload.width || item.width,
+                height: payload.height || item.height,
+                driveFileId: item.id,
+                source: "drive",
               });
-              if (res.ok) {
-                const saved: UploadedSitePhoto = await res.json();
-                anySaved = true;
-                void savePhotoBackup({
-                  id: saved.id,
-                  name: saved.name,
-                  mimeType: saved.mimeType || blob.type || "image/jpeg",
-                  width: saved.width,
-                  height: saved.height,
-                  source: saved.source,
-                  driveFileId: saved.driveFileId,
-                  url: saved.url,
-                  blob,
-                  savedAt: Date.now(),
-                });
-                setUploadedPhotos((prev) =>
-                  prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
-                );
-              }
+              anySaved = true;
+              void savePhotoBackup({
+                id: saved.id,
+                name: saved.name,
+                mimeType: saved.mimeType || blob.type || "image/jpeg",
+                width: saved.width,
+                height: saved.height,
+                source: saved.source,
+                driveFileId: saved.driveFileId,
+                url: saved.url,
+                blob,
+                savedAt: Date.now(),
+              });
+              setUploadedPhotos((prev) =>
+                prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
+              );
             }
           } catch {
             // Skip unreachable Drive entry without blocking remaining photos
@@ -1041,34 +1096,27 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
           });
           if (blob) {
             const dataUrl = await blobToDataUrl(blob);
-            const res = await fetch("/api/site-media/upload", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                filename: photo.name,
-                mimeType: blob.type || "image/jpeg",
-                dataUrl,
-                width: photo.width,
-                height: photo.height,
-                driveFileId: photo.driveFileId,
-                source: "drive",
-              }),
+            const saved = await postUploadPayload({
+              filename: photo.name,
+              mimeType: blob.type || "image/jpeg",
+              dataUrl,
+              width: photo.width,
+              height: photo.height,
+              driveFileId: photo.driveFileId,
+              source: "drive",
             });
-            if (res.ok) {
-              const saved: UploadedSitePhoto = await res.json();
-              setUploadedPhotos((prev) =>
-                prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
-              );
-              return {
-                fileId: photo.driveFileId,
-                uploadId: saved.id,
-                publicUrl: saved.url,
-                name: saved.name,
-                width: saved.width,
-                height: saved.height,
-                megapixels: saved.megapixels,
-              };
-            }
+            setUploadedPhotos((prev) =>
+              prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
+            );
+            return {
+              fileId: photo.driveFileId,
+              uploadId: saved.id,
+              publicUrl: saved.url,
+              name: saved.name,
+              width: saved.width,
+              height: saved.height,
+              megapixels: saved.megapixels,
+            };
           }
         } catch {
           // fallback cleanly to ephemeral Drive fileId if upload fails
@@ -1253,7 +1301,9 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
 
   const uploadLocalPhotos = useCallback(
     async (files: FileList | File[]) => {
-      const fileArray = Array.from(files).filter((f) => f.type.startsWith("image/"));
+      const fileArray = Array.from(files).filter(
+        (f) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|gif|avif|heic|heif)$/i.test(f.name)
+      );
       if (fileArray.length === 0) {
         throw new Error("Please select image files (JPG, PNG, WebP).");
       }
@@ -1263,19 +1313,10 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
       try {
         for (const file of fileArray) {
           const payload = await prepareUploadPayload(file);
-          const res = await fetch("/api/site-media/upload", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              ...payload,
-              source: "upload",
-            }),
+          const saved = await postUploadPayload({
+            ...payload,
+            source: "upload",
           });
-          if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(err?.message || `Failed to upload ${file.name}`);
-          }
-          const saved: UploadedSitePhoto = await res.json();
           savedList.push(saved);
           void savePhotoBackup({
             id: saved.id,

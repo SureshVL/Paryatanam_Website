@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -306,6 +307,60 @@ export async function pushUploadToVps(payload) {
   }
   if (!token) {
     throw new Error("VPS_MEDIA_TOKEN is missing.");
+  }
+
+  const dataUrl = String(payload?.dataUrl || "");
+  const CHUNK_THRESHOLD = 600_000;
+  const CHUNK_SIZE = 450_000;
+
+  if (dataUrl.length > CHUNK_THRESHOLD) {
+    const uploadId = crypto.randomUUID();
+    const totalChunks = Math.ceil(dataUrl.length / CHUNK_SIZE);
+    const { dataUrl: _omitted, ...meta } = payload ?? {};
+    let fallbackToSingle = false;
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const chunk = dataUrl.slice(chunkIndex * CHUNK_SIZE, (chunkIndex + 1) * CHUNK_SIZE);
+      const chunkBody =
+        chunkIndex === 0
+          ? { ...meta, uploadId, chunkIndex, totalChunks, chunk }
+          : { uploadId, chunkIndex, totalChunks, chunk };
+
+      const res = await fetch(`${cfg.baseUrl}/media-api/upload-chunk`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(chunkBody),
+        signal: AbortSignal.timeout(25000),
+      });
+
+      if (res.status === 404 && chunkIndex === 0) {
+        fallbackToSingle = true;
+        break;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.message || `VPS chunk upload failed (${res.status}).`);
+      }
+
+      if (chunkIndex === totalChunks - 1) {
+        invalidateVpsManifestCache();
+        const photo = data.photo
+          ? { ...data.photo, url: normalizeVpsPhotoUrl(data.photo.url, cfg.baseUrl) }
+          : normalizeVpsPhotoUrl(data?.url, cfg.baseUrl);
+        return {
+          photo,
+          deduplicated: Boolean(data.deduplicated),
+        };
+      }
+    }
+
+    if (!fallbackToSingle) {
+      throw new Error("VPS chunk upload did not complete.");
+    }
   }
 
   const res = await fetch(`${cfg.baseUrl}/media-api/upload`, {

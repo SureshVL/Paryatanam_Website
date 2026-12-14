@@ -92,16 +92,57 @@ function Home() {
   );
 }
 
+function pickRealPhotoFallback(
+  photos: UnifiedPhoto[],
+  keywords: string[],
+  excludeUrls: Set<string> = new Set(),
+  preferLandscape = true
+): UnifiedPhoto | undefined {
+  if (photos.length === 0) return undefined;
+  const pool = photos.filter(
+    (p) => (p.publicUrl || p.driveFileId) && !excludeUrls.has(p.publicUrl || p.id)
+  );
+  const candidates = pool.length > 0 ? pool : photos.filter((p) => p.publicUrl || p.driveFileId);
+  const scored = candidates
+    .map((p) => {
+      const text = `${p.identifiedTitle || ""} ${p.name} ${p.aiCategory || ""} ${p.aiLocation || ""} ${p.aiSummary || ""}`.toLowerCase();
+      let score = 0;
+      for (const kw of keywords) {
+        if (text.includes(kw)) score += 4;
+      }
+      if (preferLandscape && p.orientation === "landscape") score += 2;
+      if (
+        text.includes("selfie") ||
+        text.includes("posing") ||
+        text.includes("standing") ||
+        text.includes("man in ") ||
+        text.includes("traveler")
+      ) {
+        score -= 3;
+      }
+      return { p, score };
+    })
+    .sort((a, b) => b.score - a.score);
+  return scored[0]?.p;
+}
+
 /* ─────────────── HERO ─────────────── */
 function Hero() {
+  const { photos, slotAssignments } = useDriveMedia();
+  const realHero = !slotAssignments.heroTemple
+    ? pickRealPhotoFallback(photos, ["temple", "gopuram", "shiva", "himalaya", "monastery"])
+    : undefined;
+
   return (
     <section className="relative -mt-[72px]">
       <div className="relative h-[600px] overflow-hidden md:h-[700px] lg:h-[820px]">
         <div className="absolute inset-0 scale-110 animate-[hero-zoom_20s_ease-out_forwards]">
           <SmartImage
             slotKey="heroTemple"
+            publicUrl={slotAssignments.heroTemple?.publicUrl ?? realHero?.publicUrl}
+            driveFileId={slotAssignments.heroTemple?.fileId ?? realHero?.driveFileId}
             fallbackSrc={heroTemple}
-            alt="Grand Hindu temple gopuram against golden sky"
+            alt="Grand Indian heritage and sacred architecture"
             width={1920}
             height={1088}
             className="h-full w-full object-cover"
@@ -347,7 +388,8 @@ function Stats() {
 
 /* ─────────────── FEATURED DESTINATIONS ─────────────── */
 function FeaturedDestinations() {
-  const destinations: Array<{
+  const { photos, slotAssignments } = useDriveMedia();
+  const baseDestinations: Array<{
     slotKey: WebsiteImageSlotKey;
     image: string;
     title: string;
@@ -367,6 +409,87 @@ function FeaturedDestinations() {
     { slotKey: "destTemple", image: destTemple, title: "Meenakshi Circuit", state: "Tamil Nadu", category: "Religious", rating: 4.9, season: "Nov – Feb", price: 11499, desc: "Dravidian gopurams and temple towns of the deep south." },
     { slotKey: "heritageHampi", image: heritageHampi, title: "Hampi Ruins", state: "Karnataka", category: "Heritage", rating: 4.8, season: "Oct – Feb", price: 10999, desc: "Vijayanagara stone empire scattered across boulder valleys." },
   ];
+
+  const cards = (() => {
+    if (photos.length === 0) {
+      return baseDestinations.map((d) => ({
+        ...d,
+        realUrl: undefined as string | undefined,
+        realDriveId: undefined as string | undefined,
+        to: "/destinations",
+      }));
+    }
+
+    const usedUrls = new Set<string>();
+    const matchedRealCards = baseDestinations
+      .filter((d) => Boolean(slotAssignments[d.slotKey]?.publicUrl || slotAssignments[d.slotKey]?.fileId))
+      .map((d) => {
+        const assigned = slotAssignments[d.slotKey];
+        if (assigned?.publicUrl) usedUrls.add(assigned.publicUrl);
+        return {
+          ...d,
+          realUrl: assigned?.publicUrl,
+          realDriveId: assigned?.fileId,
+          to: "/destinations",
+        };
+      });
+
+    const extraRealCards: Array<{
+      slotKey?: WebsiteImageSlotKey;
+      image: string;
+      realUrl?: string;
+      realDriveId?: string;
+      title: string;
+      state: string;
+      category: string;
+      rating: number;
+      season: string;
+      price: number;
+      desc: string;
+      to: string;
+    }> = [];
+
+    const scenicThemes = [
+      ["tulip", "kashmir", "srinagar", "dal lake"],
+      ["rumtek", "sikkim", "monastery", "nalanda"],
+      ["ganga", "rishikesh", "river"],
+      ["himalaya", "snow", "peak", "mountain"],
+      ["fountain", "white temple", "garden"],
+      ["gopuram", "mandapam", "temple", "stone"],
+      ["prayer", "forest", "bamboo", "shrine"],
+      ["valley", "lake", "cottage"],
+    ];
+
+    let themeIdx = 0;
+    while (matchedRealCards.length + extraRealCards.length < 8) {
+      const kws = scenicThemes[themeIdx % scenicThemes.length];
+      themeIdx++;
+      const pick = pickRealPhotoFallback(photos, kws, usedUrls, false);
+      if (!pick) break;
+      const key = pick.publicUrl || pick.id;
+      if (usedUrls.has(key) && themeIdx > scenicThemes.length) break;
+      usedUrls.add(key);
+
+      const cleanTitle = stripFileExt(pick.identifiedTitle || pick.name);
+      extraRealCards.push({
+        image: destHimalaya,
+        realUrl: pick.publicUrl,
+        realDriveId: pick.driveFileId,
+        title: cleanTitle,
+        state: pick.aiLocation || "India",
+        category: pick.aiCategory || "Real Journey",
+        rating: 4.9,
+        season: "Oct – May",
+        price: 12999,
+        desc: pick.aiSummary || "Captured live from our verified photography collection across India.",
+        to: "/gallery",
+      });
+      if (themeIdx > 24) break;
+    }
+
+    return [...matchedRealCards, ...extraRealCards].slice(0, 8);
+  })();
+
   return (
     <section className="mx-auto max-w-7xl px-4 py-24 sm:px-6 lg:px-8">
       <SectionHeader
@@ -374,44 +497,50 @@ function FeaturedDestinations() {
         title="Signature destinations"
         subtitle="Verified experiences across India's most iconic regions."
         action={
-          <Button variant="outline">
-            View all destinations <ArrowRight className="h-4 w-4" />
+          <Button asChild variant="outline">
+            <Link to="/gallery">
+              View all destinations <ArrowRight className="h-4 w-4" />
+            </Link>
           </Button>
         }
       />
       <div className="mt-14 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
-        {destinations.map((d) => (
-          <article key={d.title} className="surface-card hover-lift group overflow-hidden">
-            <div className="img-zoom relative aspect-[4/5]">
-              <SmartImage
-                slotKey={d.slotKey}
-                fallbackSrc={d.image}
-                alt={`${d.title}, ${d.state}`}
-                loading="lazy"
-                width={800}
-                height={1000}
-                className="h-full w-full object-cover"
-              />
-              <button
-                aria-label="Add to wishlist"
-                className="absolute right-3 top-3 grid h-9 w-9 place-items-center rounded-full bg-white/95 text-slate-ink shadow-sm transition-colors hover:text-accent"
-              >
-                <Heart className="h-4 w-4" />
-              </button>
-              <Badge className="absolute left-3 top-3 bg-white/95 text-foreground hover:bg-white">
-                {d.category}
-              </Badge>
-            </div>
+        {cards.map((d) => (
+          <article key={`${d.title}-${d.realUrl ?? d.slotKey}`} className="surface-card hover-lift group overflow-hidden">
+            <Link to={d.to} className="block">
+              <div className="img-zoom relative aspect-[4/5] bg-muted">
+                <SmartImage
+                  slotKey={d.slotKey}
+                  publicUrl={d.realUrl}
+                  driveFileId={d.realDriveId}
+                  fallbackSrc={d.image}
+                  alt={`${d.title}, ${d.state}`}
+                  loading="lazy"
+                  width={800}
+                  height={1000}
+                  className="h-full w-full object-cover"
+                />
+                <span
+                  aria-label="Add to wishlist"
+                  className="absolute right-3 top-3 grid h-9 w-9 place-items-center rounded-full bg-white/95 text-slate-ink shadow-sm transition-colors hover:text-accent"
+                >
+                  <Heart className="h-4 w-4" />
+                </span>
+                <Badge className="absolute left-3 top-3 bg-white/95 text-foreground hover:bg-white">
+                  {d.category}
+                </Badge>
+              </div>
+            </Link>
             <div className="p-5">
               <div className="flex items-center justify-between gap-2">
-                <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <MapPin className="h-3.5 w-3.5" /> {d.state}
+                <p className="flex items-center gap-1.5 text-xs text-muted-foreground truncate">
+                  <MapPin className="h-3.5 w-3.5 shrink-0" /> {d.state}
                 </p>
-                <span className="flex items-center gap-1 text-sm font-medium">
+                <span className="flex items-center gap-1 text-sm font-medium shrink-0">
                   <Star className="h-4 w-4 fill-accent text-accent" /> {d.rating.toFixed(1)}
                 </span>
               </div>
-              <h3 className="text-h4 mt-2 text-foreground">{d.title}</h3>
+              <h3 className="text-h4 mt-2 text-foreground line-clamp-1">{d.title}</h3>
               <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground line-clamp-2">
                 {d.desc}
               </p>
@@ -657,6 +786,10 @@ function StudentTourism() {
 
 /* ─────────────── AI PLANNER ─────────────── */
 function AIPlannerPreview() {
+  const { photos, slotAssignments } = useDriveMedia();
+  const realPlannerPhoto = !slotAssignments.destRajasthan
+    ? pickRealPhotoFallback(photos, ["valley", "temple", "monastery", "tulip"])
+    : undefined;
   const day = [
     { time: "Day 1", title: "Arrival in Jaipur", body: "City palace, Hawa Mahal & Chokhi Dhani dinner" },
     { time: "Day 2", title: "Amber Fort & Nahargarh", body: "Sunrise elephant ride and heritage stepwells" },
@@ -726,8 +859,10 @@ function AIPlannerPreview() {
             <div className="relative">
               <SmartImage
                 slotKey="destRajasthan"
+                publicUrl={slotAssignments.destRajasthan?.publicUrl ?? realPlannerPhoto?.publicUrl}
+                driveFileId={slotAssignments.destRajasthan?.fileId ?? realPlannerPhoto?.driveFileId}
                 fallbackSrc={destRajasthan}
-                alt="Rajasthan trip map preview"
+                alt="India heritage trip preview"
                 loading="lazy"
                 width={600}
                 height={600}
@@ -748,8 +883,17 @@ function AIPlannerPreview() {
 
 /* ─────────────── HERITAGE STORY ─────────────── */
 function HeritageStory() {
+  const { photos, slotAssignments } = useDriveMedia();
+  const realSecondStory = !slotAssignments.destRajasthan
+    ? pickRealPhotoFallback(
+        photos,
+        ["stone", "pillars", "temple", "chariot", "cave"],
+        new Set(slotAssignments.heritageHampi?.publicUrl ? [slotAssignments.heritageHampi.publicUrl] : [])
+      )
+    : undefined;
   const stories: Array<{
     slotKey: WebsiteImageSlotKey;
+    realPhoto?: UnifiedPhoto;
     image: string;
     eyebrow: string;
     title: string;
@@ -764,10 +908,11 @@ function HeritageStory() {
     },
     {
       slotKey: "destRajasthan",
+      realPhoto: realSecondStory,
       image: destRajasthan,
-      eyebrow: "Living Heritage · Rajasthan",
-      title: "Forts of the Rajputs, still alive today",
-      body: "Amber, Mehrangarh, Chittorgarh — palaces still occupied by descendants, workshops still practising the crafts of court artisans.",
+      eyebrow: "Living Heritage · India",
+      title: "Sacred stone & living craftsmanship across India",
+      body: "Ancient stone colonnades, carved temple chariots, and sunlit sanctuaries where centuries-old artistry still breathes.",
     },
   ];
   return (
@@ -788,6 +933,8 @@ function HeritageStory() {
             <div className="img-zoom overflow-hidden rounded-lg shadow-md">
               <SmartImage
                 slotKey={s.slotKey}
+                publicUrl={slotAssignments[s.slotKey]?.publicUrl ?? s.realPhoto?.publicUrl}
+                driveFileId={slotAssignments[s.slotKey]?.fileId ?? s.realPhoto?.driveFileId}
                 fallbackSrc={s.image}
                 alt={s.title}
                 loading="lazy"
@@ -800,8 +947,10 @@ function HeritageStory() {
               <p className="text-overline text-secondary">{s.eyebrow}</p>
               <h3 className="text-h1 mt-3 text-foreground">{s.title}</h3>
               <p className="text-body-lg mt-4 text-muted-foreground">{s.body}</p>
-              <Button variant="outline" className="mt-6">
-                Read the story <ArrowRight className="h-4 w-4" />
+              <Button asChild variant="outline" className="mt-6">
+                <Link to="/blogs">
+                  Read the story <ArrowRight className="h-4 w-4" />
+                </Link>
               </Button>
             </div>
           </article>
@@ -813,8 +962,22 @@ function HeritageStory() {
 
 /* ─────────────── TEMPLE CIRCUIT ─────────────── */
 function TempleCircuit() {
+  const { photos, slotAssignments } = useDriveMedia();
+  const realMiddleTemple = !slotAssignments.destVaranasi
+    ? pickRealPhotoFallback(
+        photos,
+        ["shrine", "temple", "nandi", "fountain", "monastery"],
+        new Set(
+          [
+            slotAssignments.destTemple?.publicUrl,
+            slotAssignments.heritageHampi?.publicUrl,
+          ].filter((v): v is string => Boolean(v))
+        )
+      )
+    : undefined;
   const temples: Array<{
     slotKey: WebsiteImageSlotKey;
+    realPhoto?: UnifiedPhoto;
     image: string;
     title: string;
     location: string;
@@ -822,7 +985,15 @@ function TempleCircuit() {
     note: string;
   }> = [
     { slotKey: "destTemple", image: destTemple, title: "Meenakshi Amman", location: "Madurai, Tamil Nadu", season: "Nov – Feb", note: "Dravidian gopurams from the 6th century." },
-    { slotKey: "destVaranasi", image: destVaranasi, title: "Kashi Vishwanath", location: "Varanasi, UP", season: "Oct – Mar", note: "Jyotirlinga on the western bank of the Ganges." },
+    {
+      slotKey: "destVaranasi",
+      realPhoto: realMiddleTemple,
+      image: destVaranasi,
+      title: realMiddleTemple ? stripFileExt(realMiddleTemple.identifiedTitle || realMiddleTemple.name) : "Kashi Vishwanath",
+      location: realMiddleTemple?.aiLocation || "Varanasi, UP",
+      season: "Oct – Mar",
+      note: realMiddleTemple?.aiSummary || "Jyotirlinga on the western bank of the Ganges.",
+    },
     { slotKey: "heritageHampi", image: heritageHampi, title: "Virupaksha Temple", location: "Hampi, Karnataka", season: "Oct – Feb", note: "Continuously worshipped since the 7th century." },
   ];
   return (
@@ -839,6 +1010,8 @@ function TempleCircuit() {
               <div className="img-zoom aspect-[4/3]">
                 <SmartImage
                   slotKey={t.slotKey}
+                  publicUrl={slotAssignments[t.slotKey]?.publicUrl ?? t.realPhoto?.publicUrl}
+                  driveFileId={slotAssignments[t.slotKey]?.fileId ?? t.realPhoto?.driveFileId}
                   fallbackSrc={t.image}
                   alt={t.title}
                   loading="lazy"
@@ -851,14 +1024,16 @@ function TempleCircuit() {
                 <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                   <MapPin className="h-3.5 w-3.5" /> {t.location}
                 </p>
-                <h3 className="text-h4 mt-2 text-foreground">{t.title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{t.note}</p>
+                <h3 className="text-h4 mt-2 text-foreground line-clamp-1">{t.title}</h3>
+                <p className="mt-2 text-sm leading-relaxed text-muted-foreground line-clamp-2">{t.note}</p>
                 <div className="mt-4 flex items-center justify-between border-t border-border pt-4 text-xs">
                   <span className="text-muted-foreground">
                     Best season · <span className="font-medium text-foreground">{t.season}</span>
                   </span>
-                  <Button variant="ghost" size="sm" className="text-primary hover:text-primary">
-                    Plan visit <ChevronRight className="h-4 w-4" />
+                  <Button asChild variant="ghost" size="sm" className="text-primary hover:text-primary">
+                    <Link to="/gallery">
+                      Plan visit <ChevronRight className="h-4 w-4" />
+                    </Link>
                   </Button>
                 </div>
               </div>
@@ -872,6 +1047,10 @@ function TempleCircuit() {
 
 /* ─────────────── SPORTS / ADVENTURE ─────────────── */
 function SportsAdventure() {
+  const { photos, slotAssignments } = useDriveMedia();
+  const realAdventureBg = !slotAssignments.destHimalaya
+    ? pickRealPhotoFallback(photos, ["himalaya", "snow", "mountain", "peak"])
+    : undefined;
   const activities = [
     { icon: Mountain, title: "Himalayan Trekking", meta: "Uttarakhand · Himachal · Ladakh" },
     { icon: Ship, title: "River Rafting", meta: "Rishikesh · Zanskar · Teesta" },
@@ -882,6 +1061,8 @@ function SportsAdventure() {
     <section className="relative overflow-hidden bg-charcoal py-24 text-primary-foreground">
       <SmartImage
         slotKey="destHimalaya"
+        publicUrl={slotAssignments.destHimalaya?.publicUrl ?? realAdventureBg?.publicUrl}
+        driveFileId={slotAssignments.destHimalaya?.fileId ?? realAdventureBg?.driveFileId}
         fallbackSrc={destHimalaya}
         alt=""
         aria-hidden
@@ -1011,6 +1192,10 @@ function Connectivity() {
 
 /* ─────────────── TRAINING CENTER ─────────────── */
 function TrainingCenter() {
+  const { photos, slotAssignments } = useDriveMedia();
+  const realTrainingPhoto = !slotAssignments.destVaranasi
+    ? pickRealPhotoFallback(photos, ["ganga", "rishikesh", "monastery", "temple"])
+    : undefined;
   const modules = [
     { icon: Play, title: "Video Lessons", meta: "80+ hours from certified guides" },
     { icon: BookOpen, title: "Travel Guides", meta: "Region-wise reading library" },
@@ -1023,6 +1208,8 @@ function TrainingCenter() {
         <div className="surface-card relative overflow-hidden">
           <SmartImage
             slotKey="destVaranasi"
+            publicUrl={slotAssignments.destVaranasi?.publicUrl ?? realTrainingPhoto?.publicUrl}
+            driveFileId={slotAssignments.destVaranasi?.fileId ?? realTrainingPhoto?.driveFileId}
             fallbackSrc={destVaranasi}
             alt="Training center classroom on Indian culture"
             loading="lazy"
@@ -1346,10 +1533,16 @@ function BlogsSection() {
 
 /* ─────────────── NEWSLETTER ─────────────── */
 function Newsletter() {
+  const { photos, slotAssignments } = useDriveMedia();
+  const realNewsletterBg = !slotAssignments.newsletterBg
+    ? pickRealPhotoFallback(photos, ["sunset", "valley", "mountain", "tulip", "lake"])
+    : undefined;
   return (
     <section className="relative overflow-hidden">
       <SmartImage
         slotKey="newsletterBg"
+        publicUrl={slotAssignments.newsletterBg?.publicUrl ?? realNewsletterBg?.publicUrl}
+        driveFileId={slotAssignments.newsletterBg?.fileId ?? realNewsletterBg?.driveFileId}
         fallbackSrc={newsletterBg}
         alt=""
         aria-hidden

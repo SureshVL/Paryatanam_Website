@@ -88,6 +88,120 @@ function toLocalUploadUrlIfMatching(rawUrl) {
   return trimmed;
 }
 
+const pendingUploadChunks = new Map();
+const MAX_CHUNK_SESSIONS = 48;
+const MAX_CHUNKS_PER_FILE = 120;
+const CHUNK_SESSION_TTL_MS = 10 * 60 * 1000;
+
+function sweepExpiredUploadChunks() {
+  const cutoff = Date.now() - CHUNK_SESSION_TTL_MS;
+  for (const [id, entry] of pendingUploadChunks.entries()) {
+    if (entry.createdAt < cutoff) {
+      pendingUploadChunks.delete(id);
+    }
+  }
+}
+
+function assembleChunkUpload(body) {
+  sweepExpiredUploadChunks();
+
+  const uploadId = String(body?.uploadId || "").trim();
+  const chunkIndex = Number(body?.chunkIndex);
+  const totalChunks = Number(body?.totalChunks);
+  const chunk = body?.chunk;
+
+  if (!/^[A-Za-z0-9_-]{8,80}$/.test(uploadId)) {
+    return { errorStatus: 400, errorMessage: "Invalid uploadId" };
+  }
+  if (
+    !Number.isInteger(totalChunks) ||
+    totalChunks < 1 ||
+    totalChunks > MAX_CHUNKS_PER_FILE ||
+    !Number.isInteger(chunkIndex) ||
+    chunkIndex < 0 ||
+    chunkIndex >= totalChunks
+  ) {
+    return { errorStatus: 400, errorMessage: "Invalid chunk indices" };
+  }
+  if (typeof chunk !== "string" || chunk.length === 0 || chunk.length > 1_000_000) {
+    return { errorStatus: 400, errorMessage: "Invalid or oversized chunk payload" };
+  }
+
+  let session = pendingUploadChunks.get(uploadId);
+  if (!session) {
+    if (pendingUploadChunks.size >= MAX_CHUNK_SESSIONS) {
+      return { errorStatus: 429, errorMessage: "Too many concurrent chunked uploads" };
+    }
+    session = {
+      chunks: new Array(totalChunks).fill(null),
+      totalChunks,
+      received: 0,
+      meta: {},
+      createdAt: Date.now(),
+    };
+    pendingUploadChunks.set(uploadId, session);
+  }
+
+  if (session.totalChunks !== totalChunks) {
+    pendingUploadChunks.delete(uploadId);
+    return { errorStatus: 400, errorMessage: "Mismatched chunk count for uploadId" };
+  }
+
+  if (session.chunks[chunkIndex] === null) {
+    session.received++;
+  }
+  session.chunks[chunkIndex] = chunk;
+
+  const metaFields = [
+    "filename",
+    "mimeType",
+    "width",
+    "height",
+    "driveFileId",
+    "googlePhotosUrl",
+    "source",
+    "identifiedTitle",
+    "aiCategory",
+    "aiLocation",
+    "aiSummary",
+    "matchedSlotKey",
+  ];
+  for (const field of metaFields) {
+    if (body[field] !== undefined && body[field] !== null && body[field] !== "") {
+      session.meta[field] = body[field];
+    }
+  }
+
+  if (session.received < totalChunks) {
+    return { complete: false, received: session.received, totalChunks };
+  }
+
+  const dataUrl = session.chunks.join("");
+  pendingUploadChunks.delete(uploadId);
+
+  const base64Part = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+  const buffer = Buffer.from(base64Part, "base64");
+  if (!buffer.length) {
+    return { errorStatus: 400, errorMessage: "Empty reassembled image payload" };
+  }
+
+  const detectedMime = detectImageSignature(buffer);
+  if (!detectedMime) {
+    return {
+      errorStatus: 400,
+      errorMessage: "Unsupported or invalid image data. Only JPG, PNG, WebP, GIF, and AVIF images are allowed.",
+    };
+  }
+
+  return {
+    complete: true,
+    dataUrl,
+    buffer,
+    detectedMime,
+    meta: session.meta,
+  };
+}
+
 function isNetworkError(error) {
   const msg = String(error?.message ?? error ?? "");
   return (
@@ -595,6 +709,67 @@ export function registerApiRoutes(app) {
     }
   });
 
+  app.post("/api/site-media/upload-chunk", async (req, res) => {
+    try {
+      const assembled = assembleChunkUpload(req.body ?? {});
+      if (assembled.errorStatus) {
+        return res.status(assembled.errorStatus).json({ message: assembled.errorMessage });
+      }
+      if (!assembled.complete) {
+        return res.status(202).json({
+          partial: true,
+          received: assembled.received,
+          totalChunks: assembled.totalChunks,
+        });
+      }
+
+      const {
+        filename = "photo.jpg",
+        mimeType = "image/jpeg",
+        width = 0,
+        height = 0,
+        driveFileId,
+        googlePhotosUrl,
+        source = "upload",
+      } = assembled.meta;
+
+      if (isVpsConfigured()) {
+        try {
+          const { photo, deduplicated } = await pushUploadToVps({
+            filename,
+            mimeType: assembled.detectedMime || mimeType,
+            dataUrl: assembled.dataUrl,
+            width,
+            height,
+            driveFileId,
+            googlePhotosUrl,
+            source,
+          });
+          return res.status(deduplicated ? 200 : 201).json(photo);
+        } catch (vpsErr) {
+          return res.status(502).json({
+            message: vpsErr?.message || "Failed to push uploaded photo to VPS media storage.",
+          });
+        }
+      }
+
+      const { photo, deduplicated } = saveUploadedSitePhoto({
+        filename,
+        mimeType: assembled.detectedMime || mimeType,
+        buffer: assembled.buffer,
+        width,
+        height,
+        driveFileId,
+        googlePhotosUrl,
+        source,
+      });
+
+      res.status(deduplicated ? 200 : 201).json(photo);
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
   app.put("/api/site-media/slots", async (req, res) => {
     try {
       const { slotAssignments } = req.body ?? {};
@@ -944,6 +1119,57 @@ export function registerApiRoutes(app) {
         filename,
         mimeType: detectedMime || mimeType,
         buffer,
+        width,
+        height,
+        driveFileId,
+        googlePhotosUrl,
+        source,
+        identifiedTitle,
+        aiCategory,
+        aiLocation,
+        aiSummary,
+        matchedSlotKey,
+      });
+
+      res.status(deduplicated ? 200 : 201).json({ photo, deduplicated });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.post("/media-api/upload-chunk", requireVpsMediaToken, (req, res) => {
+    try {
+      const assembled = assembleChunkUpload(req.body ?? {});
+      if (assembled.errorStatus) {
+        return res.status(assembled.errorStatus).json({ message: assembled.errorMessage });
+      }
+      if (!assembled.complete) {
+        return res.status(202).json({
+          partial: true,
+          received: assembled.received,
+          totalChunks: assembled.totalChunks,
+        });
+      }
+
+      const {
+        filename = "photo.jpg",
+        mimeType = "image/jpeg",
+        width = 0,
+        height = 0,
+        driveFileId,
+        googlePhotosUrl,
+        source = "upload",
+        identifiedTitle,
+        aiCategory,
+        aiLocation,
+        aiSummary,
+        matchedSlotKey,
+      } = assembled.meta;
+
+      const { photo, deduplicated } = saveUploadedSitePhoto({
+        filename,
+        mimeType: assembled.detectedMime || mimeType,
+        buffer: assembled.buffer,
         width,
         height,
         driveFileId,

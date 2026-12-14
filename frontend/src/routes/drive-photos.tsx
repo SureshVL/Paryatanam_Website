@@ -193,7 +193,12 @@ function DrivePhotosPage() {
           source: "upload",
           uploadId: u.id,
           publicUrl: u.url,
-          name: u.name,
+          name: u.identifiedTitle || u.name,
+          identifiedTitle: u.identifiedTitle,
+          aiCategory: u.aiCategory,
+          aiLocation: u.aiLocation,
+          aiSummary: u.aiSummary,
+          matchedSlotKey: u.matchedSlotKey,
           mimeType: u.mimeType,
           sizeBytes: u.sizeBytes,
           width: u.width,
@@ -695,17 +700,17 @@ function DrivePhotosPage() {
           </div>
 
           {photos.length === 0 && !isUploading && !isLoadingPhotos && (
-            <div className="flex items-start gap-2.5 rounded-md border border-border bg-muted/60 px-4 py-3 text-xs text-muted-foreground leading-relaxed">
-              <AlertCircle className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-50/70 px-4 py-3 text-xs text-amber-950 leading-relaxed">
+              <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
               <span>
                 <strong>
                   {storageMode === "vps-connected"
-                    ? "No photos in VPS library yet:"
-                    : "No custom uploads on disk right now:"}
+                    ? "No image files stored on your VPS yet:"
+                    : "No image files stored on this server yet:"}
                 </strong>{" "}
                 {storageMode === "vps-connected"
                   ? "Drop your photos below or connect Google Drive once to push them straight to your Hostinger VPS over HTTPS."
-                  : "Default high-res destination photos are shown across the site. Drop your photos below, connect Google Drive, or link your Hostinger VPS above for permanent hosting."}
+                  : "Git syncs the 82-photo catalog (titles, blogs, and slots) without copying large image binaries. Drop your photo folder in the uploader below once (4K originals upload automatically in chunks) to restore all 82 real photos across the Hero Marquee, Signature Destinations, Galleries, and Blogs."}
               </span>
             </div>
           )}
