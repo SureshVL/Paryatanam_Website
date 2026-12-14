@@ -71,6 +71,11 @@ export type UploadedSitePhoto = {
   id: string;
   driveFileId?: string;
   name: string;
+  identifiedTitle?: string;
+  aiCategory?: string;
+  aiLocation?: string;
+  aiSummary?: string;
+  matchedSlotKey?: WebsiteImageSlotKey;
   mimeType: string;
   sizeBytes: number;
   width: number;
@@ -91,6 +96,11 @@ export type UnifiedPhoto = {
   publicUrl?: string;
   thumbnailLink?: string;
   name: string;
+  identifiedTitle?: string;
+  aiCategory?: string;
+  aiLocation?: string;
+  aiSummary?: string;
+  matchedSlotKey?: WebsiteImageSlotKey;
   mimeType: string;
   sizeBytes: number;
   width: number;
@@ -111,6 +121,39 @@ export type SlotAssignment = {
   megapixels: number;
 };
 
+export type DuplicatePhotoItem = {
+  id: string;
+  url: string;
+  name: string;
+  identifiedTitle?: string;
+  aiCategory?: string;
+  aiLocation?: string;
+  width: number;
+  height: number;
+  megapixels: number;
+  sizeBytes: number;
+  orientation: "landscape" | "portrait" | "square";
+  resolutionTier: "4K+" | "Full HD" | "HD" | "Standard";
+  matchedSlotKey?: WebsiteImageSlotKey;
+  activeSlotKeys: WebsiteImageSlotKey[];
+};
+
+export type DuplicateCluster = {
+  clusterId: string;
+  reason: "near-identical" | "same-scene";
+  sceneLabel: string;
+  keepers: DuplicatePhotoItem[];
+  duplicates: DuplicatePhotoItem[];
+};
+
+export type DuplicateScanResult = {
+  totalPhotos: number;
+  duplicateCount: number;
+  keptAfterTrimCount: number;
+  clusters: DuplicateCluster[];
+  aiError: string | null;
+};
+
 type DriveMediaContextValue = {
   googleUser: User | null;
   accessToken: string | null;
@@ -121,6 +164,12 @@ type DriveMediaContextValue = {
   isSyncingWebsite: boolean;
   isCachingDrive: boolean;
   isSyncingVps: boolean;
+  isIdentifyingPhotos: boolean;
+  isSavingVpsConfig: boolean;
+  isScanningDuplicates: boolean;
+  isRemovingDuplicates: boolean;
+  duplicateScanResult: DuplicateScanResult | null;
+  needsIdentificationCount: number;
   driveSyncProgress: { total: number; cached: number } | null;
   vpsSyncProgress: { total: number; synced: number } | null;
   driveError: string | null;
@@ -144,6 +193,15 @@ type DriveMediaContextValue = {
   disconnectGoogleDrive: () => Promise<void>;
   refreshPhotos: (folderId?: string, query?: string) => Promise<void>;
   refreshSiteMedia: () => Promise<void>;
+  identifyAllPhotos: (force?: boolean) => Promise<{ identified: number; total: number }>;
+  scanDuplicates: (maxPerScene?: number) => Promise<DuplicateScanResult>;
+  removeDuplicates: (
+    removeIds: string[],
+    slotTransfers?: Record<string, string>
+  ) => Promise<{ removedCount: number; remainingCount: number }>;
+  clearDuplicateScan: () => void;
+  saveVpsConfig: (vpsMediaUrl: string, vpsMediaToken: string) => Promise<{ connected: boolean; vpsHost: string | null }>;
+  disconnectVpsConfig: () => Promise<void>;
   syncToVps: () => Promise<{ synced: number; total: number }>;
   uploadLocalPhotos: (files: FileList | File[]) => Promise<UploadedSitePhoto[]>;
   importGooglePhotosLink: (url: string) => Promise<UploadedSitePhoto[]>;
@@ -240,6 +298,12 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
   const [isSyncingWebsite, setIsSyncingWebsite] = useState(false);
   const [isCachingDrive, setIsCachingDrive] = useState(false);
   const [isSyncingVps, setIsSyncingVps] = useState(false);
+  const [isIdentifyingPhotos, setIsIdentifyingPhotos] = useState(false);
+  const [isSavingVpsConfig, setIsSavingVpsConfig] = useState(false);
+  const [isScanningDuplicates, setIsScanningDuplicates] = useState(false);
+  const [isRemovingDuplicates, setIsRemovingDuplicates] = useState(false);
+  const [duplicateScanResult, setDuplicateScanResult] = useState<DuplicateScanResult | null>(null);
+  const [needsIdentificationCount, setNeedsIdentificationCount] = useState(0);
   const [driveSyncProgress, setDriveSyncProgress] = useState<{
     total: number;
     cached: number;
@@ -289,6 +353,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
   const invalidateStoryCaches = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ["galleries"] });
     queryClient.invalidateQueries({ queryKey: ["blogs"] });
+    queryClient.invalidateQueries({ queryKey: ["reviews"] });
   }, [queryClient]);
 
   const setPreferredAccountEmail = useCallback((email: string) => {
@@ -429,6 +494,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
       setStorageMode(mode);
       setVpsHost(data.vpsHost ?? null);
       setVpsError(data.vpsError ?? null);
+      setNeedsIdentificationCount(Number(data.needsIdentificationCount ?? 0));
 
       const serverPhotos = Array.isArray(data.uploadedPhotos) ? data.uploadedPhotos : [];
       setUploadedPhotos(serverPhotos);
@@ -450,6 +516,206 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
       // fallback cleanly to localStorage state
     }
   }, [restoreBackupsToServer, syncServerPhotosToBackup]);
+
+  const identifyAllPhotos = useCallback(
+    async (force = false) => {
+      setIsIdentifyingPhotos(true);
+      setVpsError(null);
+      let totalIdentified = 0;
+      let latestTotal = uploadedPhotosRef.current.length;
+      const chunkSize = 32;
+
+      try {
+        let offset = 0;
+        for (let round = 0; round < 12; round++) {
+          const res = await fetch("/api/site-media/identify-photos", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              force,
+              limit: chunkSize,
+              offset: force ? offset : 0,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(data?.message || "Could not identify photos right now.");
+          }
+          if (Array.isArray(data.uploadedPhotos)) {
+            setUploadedPhotos(data.uploadedPhotos);
+          }
+          if (data.slotAssignments && typeof data.slotAssignments === "object") {
+            setSlotAssignments(data.slotAssignments);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(data.slotAssignments));
+            } catch {
+              // ignore
+            }
+          }
+          const remaining = Number(data.needsIdentificationCount ?? 0);
+          setNeedsIdentificationCount(remaining);
+          totalIdentified += Number(data.identified ?? 0);
+          latestTotal = Number(data.total ?? latestTotal);
+
+          if (force) {
+            offset += chunkSize;
+            if (offset >= latestTotal) break;
+          } else {
+            if (remaining <= 0 || Number(data.identified ?? 0) === 0) break;
+          }
+        }
+        invalidateStoryCaches();
+        return {
+          identified: totalIdentified,
+          total: latestTotal,
+        };
+      } finally {
+        setIsIdentifyingPhotos(false);
+      }
+    },
+    [invalidateStoryCaches]
+  );
+
+  const scanDuplicates = useCallback(async (maxPerScene = 2) => {
+    setIsScanningDuplicates(true);
+    try {
+      const res = await fetch("/api/site-media/duplicates/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ maxPerScene }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.message || "Could not scan photos for duplicates.");
+      }
+      const parsed: DuplicateScanResult = {
+        totalPhotos: Number(data.totalPhotos ?? 0),
+        duplicateCount: Number(data.duplicateCount ?? 0),
+        keptAfterTrimCount: Number(data.keptAfterTrimCount ?? 0),
+        clusters: Array.isArray(data.clusters) ? data.clusters : [],
+        aiError: data.aiError ?? null,
+      };
+      setDuplicateScanResult(parsed);
+      return parsed;
+    } finally {
+      setIsScanningDuplicates(false);
+    }
+  }, []);
+
+  const clearDuplicateScan = useCallback(() => {
+    setDuplicateScanResult(null);
+  }, []);
+
+  const removeDuplicates = useCallback(
+    async (removeIds: string[], slotTransfers: Record<string, string> = {}) => {
+      setIsRemovingDuplicates(true);
+      try {
+        const res = await fetch("/api/site-media/duplicates/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ removeIds, slotTransfers }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.message || "Failed to remove selected duplicates.");
+        }
+
+        const st = data.state;
+        if (st) {
+          if (Array.isArray(st.uploadedPhotos)) {
+            setUploadedPhotos(st.uploadedPhotos);
+          }
+          if (st.slotAssignments && typeof st.slotAssignments === "object") {
+            setSlotAssignments(st.slotAssignments);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(st.slotAssignments));
+            } catch {
+              // ignore
+            }
+          }
+          if (typeof st.needsIdentificationCount === "number") {
+            setNeedsIdentificationCount(st.needsIdentificationCount);
+          }
+        }
+
+        await Promise.all(removeIds.map((id) => removePhotoBackup(id).catch(() => {})));
+        const remainingBackups = await getAllBackedUpPhotos().catch(() => []);
+        setBackupCount(remainingBackups.length);
+        setDuplicateScanResult(null);
+        invalidateStoryCaches();
+
+        return {
+          removedCount: Number(data.removedCount ?? removeIds.length),
+          remainingCount: Number(data.remainingCount ?? st?.uploadedPhotos?.length ?? 0),
+        };
+      } finally {
+        setIsRemovingDuplicates(false);
+      }
+    },
+    [invalidateStoryCaches]
+  );
+
+  const saveVpsConfig = useCallback(
+    async (vpsMediaUrl: string, vpsMediaToken: string) => {
+      setIsSavingVpsConfig(true);
+      setVpsError(null);
+      try {
+        const res = await fetch("/api/site-media/vps-config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ vpsMediaUrl, vpsMediaToken }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.message || "Failed to connect to Hostinger VPS.");
+        }
+        const st = data.state;
+        if (st) {
+          setStorageMode(st.storageMode ?? "vps-connected");
+          setVpsHost(st.vpsHost ?? data.health?.vpsHost ?? null);
+          setVpsError(st.vpsError ?? null);
+          setNeedsIdentificationCount(Number(st.needsIdentificationCount ?? 0));
+          if (Array.isArray(st.uploadedPhotos)) {
+            setUploadedPhotos(st.uploadedPhotos);
+          }
+          if (st.slotAssignments) {
+            setSlotAssignments(st.slotAssignments);
+          }
+        }
+        invalidateStoryCaches();
+        return {
+          connected: Boolean(data.health?.connected ?? true),
+          vpsHost: (data.health?.vpsHost ?? st?.vpsHost ?? null) as string | null,
+        };
+      } catch (err: any) {
+        setVpsError(err?.message || "Could not reach VPS receiver.");
+        throw err;
+      } finally {
+        setIsSavingVpsConfig(false);
+      }
+    },
+    [invalidateStoryCaches]
+  );
+
+  const disconnectVpsConfig = useCallback(async () => {
+    setIsSavingVpsConfig(true);
+    try {
+      const res = await fetch("/api/site-media/vps-config", { method: "DELETE" });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const st = data.state;
+        setStorageMode(st?.storageMode ?? "local-fallback");
+        setVpsHost(st?.vpsHost ?? null);
+        setVpsError(st?.vpsError ?? null);
+        setNeedsIdentificationCount(Number(st?.needsIdentificationCount ?? 0));
+        if (Array.isArray(st?.uploadedPhotos)) setUploadedPhotos(st.uploadedPhotos);
+        if (st?.slotAssignments) setSlotAssignments(st.slotAssignments);
+        invalidateStoryCaches();
+      }
+    } finally {
+      setIsSavingVpsConfig(false);
+    }
+  }, [invalidateStoryCaches]);
 
   // Hydrate persistent uploaded photos + slot assignments from server/VPS on mount
   useEffect(() => {
@@ -519,6 +785,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
       }
       setStorageMode(finalData?.storageMode ?? "vps-connected");
       setVpsHost(finalData?.vpsHost ?? null);
+      setNeedsIdentificationCount(Number(finalData?.needsIdentificationCount ?? 0));
       invalidateStoryCaches();
 
       return { synced: syncedCount, total: finalPhotos.length };
@@ -686,7 +953,12 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         driveFileId: u.driveFileId,
         uploadId: u.id,
         publicUrl: u.url,
-        name: u.name,
+        name: u.identifiedTitle || u.name,
+        identifiedTitle: u.identifiedTitle,
+        aiCategory: u.aiCategory,
+        aiLocation: u.aiLocation,
+        aiSummary: u.aiSummary,
+        matchedSlotKey: u.matchedSlotKey,
         mimeType: u.mimeType,
         sizeBytes: u.sizeBytes,
         width: u.width,
@@ -830,29 +1102,43 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         const chosenBySlot: Array<{ slot: WebsiteSlotMeta; photo: UnifiedPhoto }> = [];
 
         for (const slot of WEBSITE_IMAGE_SLOTS) {
-          const matches = candidates
+          const orientationOk = (p: UnifiedPhoto) =>
+            slot.preferredOrientation === "any" ||
+            p.orientation === slot.preferredOrientation;
+
+          // 1. Prefer verified AI-identified slot match
+          const aiMatches = candidates
+            .filter(
+              (p) =>
+                !usedIds.has(p.id) &&
+                p.matchedSlotKey === slot.key &&
+                orientationOk(p)
+            )
+            .sort((a, b) => b.width * b.height - a.width * a.height);
+
+          // 2. Fallback to filename/AI-description keyword match
+          const keywordMatches = candidates
             .filter((p) => {
               if (usedIds.has(p.id)) return false;
-              const lowerName = p.name.toLowerCase();
+              const searchable = `${p.name} ${p.identifiedTitle || ""} ${p.aiLocation || ""} ${p.aiSummary || ""}`.toLowerCase();
               const isPortraitSelfie =
-                lowerName.includes("portrait") && slot.key !== "heroTemple";
+                searchable.includes("portrait") && slot.key !== "heroTemple";
               if (isPortraitSelfie) return false;
-              const keywordHit = slot.keywords.some((kw) => lowerName.includes(kw));
-              const orientationOk =
-                slot.preferredOrientation === "any" ||
-                p.orientation === slot.preferredOrientation;
-              return keywordHit && orientationOk;
+              const keywordHit = slot.keywords.some((kw) => searchable.includes(kw));
+              return keywordHit && orientationOk(p);
             })
             .sort((a, b) => {
-              const score = (item: UnifiedPhoto) =>
-                slot.keywords.reduce(
-                  (acc, kw) => acc + (item.name.toLowerCase().includes(kw) ? 1 : 0),
+              const score = (item: UnifiedPhoto) => {
+                const searchable = `${item.name} ${item.identifiedTitle || ""} ${item.aiLocation || ""}`.toLowerCase();
+                return slot.keywords.reduce(
+                  (acc, kw) => acc + (searchable.includes(kw) ? 1 : 0),
                   0
                 );
+              };
               return score(b) - score(a);
             });
 
-          const best = matches[0];
+          const best = aiMatches[0] || keywordMatches[0];
           if (best) {
             usedIds.add(best.id);
             chosenBySlot.push({ slot, photo: best });
@@ -1137,6 +1423,12 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         isSyncingWebsite,
         isCachingDrive,
         isSyncingVps,
+        isIdentifyingPhotos,
+        isSavingVpsConfig,
+        isScanningDuplicates,
+        isRemovingDuplicates,
+        duplicateScanResult,
+        needsIdentificationCount,
         driveSyncProgress,
         vpsSyncProgress,
         driveError,
@@ -1160,6 +1452,12 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         disconnectGoogleDrive,
         refreshPhotos,
         refreshSiteMedia,
+        identifyAllPhotos,
+        scanDuplicates,
+        removeDuplicates,
+        clearDuplicateScan,
+        saveVpsConfig,
+        disconnectVpsConfig,
         syncToVps,
         uploadLocalPhotos,
         importGooglePhotosLink,

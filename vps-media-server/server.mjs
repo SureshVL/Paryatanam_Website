@@ -353,6 +353,11 @@ const server = http.createServer(async (req, res) => {
         driveFileId,
         googlePhotosUrl,
         source = "upload",
+        identifiedTitle,
+        aiCategory,
+        aiLocation,
+        aiSummary,
+        matchedSlotKey,
       } = body;
 
       if (typeof dataUrl !== "string" || !dataUrl.length) {
@@ -395,6 +400,27 @@ const server = http.createServer(async (req, res) => {
           existingByHash.googlePhotosUrl = googlePhotosUrl;
           dirty = true;
         }
+        if (identifiedTitle && existingByHash.identifiedTitle !== identifiedTitle) {
+          existingByHash.identifiedTitle = identifiedTitle;
+          if (filename) existingByHash.name = String(filename).slice(0, 180);
+          dirty = true;
+        }
+        if (aiCategory && existingByHash.aiCategory !== aiCategory) {
+          existingByHash.aiCategory = aiCategory;
+          dirty = true;
+        }
+        if (aiLocation && existingByHash.aiLocation !== aiLocation) {
+          existingByHash.aiLocation = aiLocation;
+          dirty = true;
+        }
+        if (aiSummary && existingByHash.aiSummary !== aiSummary) {
+          existingByHash.aiSummary = aiSummary;
+          dirty = true;
+        }
+        if (matchedSlotKey && existingByHash.matchedSlotKey !== matchedSlotKey) {
+          existingByHash.matchedSlotKey = matchedSlotKey;
+          dirty = true;
+        }
         if (dirty) writeManifest(state);
         sendJson(res, 200, { photo: existingByHash, deduplicated: true });
         return;
@@ -418,6 +444,11 @@ const server = http.createServer(async (req, res) => {
         driveFileId: driveFileId || undefined,
         googlePhotosUrl: googlePhotosUrl || undefined,
         name: String(filename).slice(0, 180),
+        identifiedTitle: identifiedTitle || undefined,
+        aiCategory: aiCategory || undefined,
+        aiLocation: aiLocation || undefined,
+        aiSummary: aiSummary || undefined,
+        matchedSlotKey: matchedSlotKey || undefined,
         mimeType: detectedMime || String(mimeType),
         sizeBytes: buffer.length,
         ...dims,
@@ -432,6 +463,37 @@ const server = http.createServer(async (req, res) => {
       });
       writeManifest(state);
       sendJson(res, 201, { photo: photoRecord, deduplicated: false });
+      return;
+    }
+
+    if (req.method === "PUT" && pathname === "/media-api/metadata") {
+      if (!isAuthorized(req)) {
+        sendJson(res, 401, { message: "Unauthorized" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const updates = Array.isArray(body?.updates) ? body.updates : [];
+      const state = reconcileManifest(req);
+      const byId = new Map(updates.map((u) => [u.id, u]));
+      const byHash = new Map(updates.filter((u) => u.contentHash).map((u) => [u.contentHash, u]));
+
+      let updatedCount = 0;
+      state.uploadedPhotos = state.uploadedPhotos.map((p) => {
+        const match = byId.get(p.id) || (p.contentHash ? byHash.get(p.contentHash) : null);
+        if (!match) return p;
+        updatedCount++;
+        return {
+          ...p,
+          name: match.name ? String(match.name).slice(0, 180) : p.name,
+          identifiedTitle: match.identifiedTitle ?? p.identifiedTitle,
+          aiCategory: match.aiCategory ?? p.aiCategory,
+          aiLocation: match.aiLocation ?? p.aiLocation,
+          aiSummary: match.aiSummary ?? p.aiSummary,
+          matchedSlotKey: match.matchedSlotKey ?? p.matchedSlotKey,
+        };
+      });
+      writeManifest(state);
+      sendJson(res, 200, { updatedCount, uploadedPhotos: state.uploadedPhotos });
       return;
     }
 

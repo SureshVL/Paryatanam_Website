@@ -35,13 +35,19 @@ function PublicGalleryPage() {
     [galleries]
   );
 
+  const heroImage = useMemo(() => {
+    const allPhotos = galleries.flatMap((g) => g.photos);
+    const landscape = allPhotos.find((p) => p.orientation === "landscape") ?? allPhotos[0];
+    return landscape ? resolveSiteImageUrl(landscape.url, "destHimalaya") : destHimalaya;
+  }, [galleries]);
+
   return (
     <PageShell>
       <PageHero
         eyebrow="Photo Galleries"
         title="Real journeys across India"
         description="Curated photo collections from Kashmir, Sikkim, the Himalayas, and South Indian heritage circuits."
-        image={destHimalaya}
+        image={heroImage}
         crumbs={[{ label: "Home", to: "/" }, { label: "Galleries" }]}
       />
 

@@ -25,11 +25,17 @@ import {
 } from "./siteMedia.js";
 import {
   checkVpsHealth,
+  clearVpsRuntimeConfig,
   deleteUploadFromVps,
+  getVpsConfig,
+  invalidateVpsManifestCache,
   isVpsConfigured,
   pushSlotsToVps,
   pushUploadToVps,
+  saveVpsRuntimeConfig,
 } from "./vpsMedia.js";
+import { identifyAllSitePhotos, needsPhotoIdentification } from "./photoIdentifier.js";
+import { removeDuplicatePhotos, scanDuplicateClusters } from "./photoDeduplicator.js";
 
 const demoSessions = new Map();
 
@@ -360,7 +366,14 @@ export function registerApiRoutes(app) {
 
   app.get("/api/site-media", async (_req, res) => {
     try {
-      res.json(await getActiveSiteMediaState());
+      const state = await getActiveSiteMediaState();
+      const needsIdentificationCount = (state.uploadedPhotos || []).filter(
+        needsPhotoIdentification
+      ).length;
+      res.json({
+        ...state,
+        needsIdentificationCount,
+      });
     } catch (error) {
       handleError(res, error);
     }
@@ -371,6 +384,107 @@ export function registerApiRoutes(app) {
       res.json(await checkVpsHealth());
     } catch (error) {
       handleError(res, error);
+    }
+  });
+
+  app.post("/api/site-media/vps-config", async (req, res) => {
+    try {
+      const { vpsMediaUrl, vpsMediaToken } = req.body ?? {};
+      const health = await saveVpsRuntimeConfig({ vpsMediaUrl, vpsMediaToken });
+      const state = await getActiveSiteMediaState({ bypassCache: true });
+      const needsIdentificationCount = (state.uploadedPhotos || []).filter(
+        needsPhotoIdentification
+      ).length;
+      res.json({
+        health,
+        state: {
+          ...state,
+          needsIdentificationCount,
+        },
+      });
+    } catch (error) {
+      res.status(400).json({
+        message: error?.message || "Could not connect to VPS receiver.",
+      });
+    }
+  });
+
+  app.delete("/api/site-media/vps-config", async (_req, res) => {
+    try {
+      clearVpsRuntimeConfig();
+      const state = await getActiveSiteMediaState({ bypassCache: true });
+      const needsIdentificationCount = (state.uploadedPhotos || []).filter(
+        needsPhotoIdentification
+      ).length;
+      res.json({
+        ok: true,
+        state: {
+          ...state,
+          needsIdentificationCount,
+        },
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.post("/api/site-media/identify-photos", async (req, res) => {
+    try {
+      const force = Boolean(req.body?.force);
+      const limit = Math.max(1, Math.min(200, Number(req.body?.limit) || 32));
+      const offset = Math.max(0, Number(req.body?.offset) || 0);
+      const result = await identifyAllSitePhotos({ force, limit, offset });
+      invalidateVpsManifestCache();
+      const needsIdentificationCount = (result.uploadedPhotos || []).filter(
+        needsPhotoIdentification
+      ).length;
+      res.json({
+        ...result,
+        needsIdentificationCount,
+      });
+    } catch (error) {
+      res.status(502).json({
+        message: error?.message || "Failed to identify photos with Gemini vision.",
+      });
+    }
+  });
+
+  app.post("/api/site-media/duplicates/scan", async (req, res) => {
+    try {
+      const maxPerScene = Number(req.body?.maxPerScene) || 2;
+      const result = await scanDuplicateClusters({ maxPerScene });
+      res.json(result);
+    } catch (error) {
+      res.status(502).json({
+        message: error?.message || "Failed to scan photo library for duplicates.",
+      });
+    }
+  });
+
+  app.post("/api/site-media/duplicates/remove", async (req, res) => {
+    try {
+      const { removeIds, slotTransfers } = req.body ?? {};
+      if (!Array.isArray(removeIds) || removeIds.length === 0) {
+        return res.status(400).json({ message: "removeIds array is required" });
+      }
+      const result = await removeDuplicatePhotos({ removeIds, slotTransfers });
+      const cfg = getVpsConfig();
+      const needsIdentificationCount = (result.state?.uploadedPhotos || []).filter(
+        needsPhotoIdentification
+      ).length;
+      res.json({
+        ...result,
+        state: {
+          ...result.state,
+          vpsHost: cfg.vpsHost ?? null,
+          vpsError: null,
+          needsIdentificationCount,
+        },
+      });
+    } catch (error) {
+      res.status(502).json({
+        message: error?.message || "Failed to remove duplicate photos.",
+      });
     }
   });
 
@@ -489,7 +603,7 @@ export function registerApiRoutes(app) {
     try {
       if (!isVpsConfigured()) {
         return res.status(400).json({
-          message: "Configure VPS_MEDIA_URL and VPS_MEDIA_TOKEN in AI Studio Secrets first.",
+          message: "Connect your Hostinger VPS URL & token first in Real Photo Studio.",
         });
       }
 
@@ -516,6 +630,11 @@ export function registerApiRoutes(app) {
           driveFileId: localPhoto.driveFileId,
           googlePhotosUrl: localPhoto.googlePhotosUrl,
           source: localPhoto.source || "upload",
+          identifiedTitle: localPhoto.identifiedTitle,
+          aiCategory: localPhoto.aiCategory,
+          aiLocation: localPhoto.aiLocation,
+          aiSummary: localPhoto.aiSummary,
+          matchedSlotKey: localPhoto.matchedSlotKey,
         });
 
         if (vpsPhoto?.url) {
@@ -545,10 +664,16 @@ export function registerApiRoutes(app) {
       }
 
       const finalState = await getActiveSiteMediaState({ bypassCache: true });
+      const needsIdentificationCount = (finalState.uploadedPhotos || []).filter(
+        needsPhotoIdentification
+      ).length;
       res.json({
         synced,
         total: finalState.uploadedPhotos.length,
-        state: finalState,
+        state: {
+          ...finalState,
+          needsIdentificationCount,
+        },
       });
     } catch (error) {
       res.status(502).json({

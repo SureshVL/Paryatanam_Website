@@ -1,5 +1,9 @@
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const VPS_CONFIG_FILE = path.join(__dirname, "data", "vps-config.json");
 const BLOCKED_HOSTNAMES = new Set(["localhost", "localhost.localdomain", "0.0.0.0", "::1"]);
 
 let manifestCache = null;
@@ -20,50 +24,145 @@ function isPrivateOrLoopbackHost(hostname) {
   return false;
 }
 
-export function getVpsConfig() {
-  const rawUrl = String(process.env.VPS_MEDIA_URL || "").trim();
-  const token = String(process.env.VPS_MEDIA_TOKEN || "").trim();
-  if (!rawUrl) {
-    return { configured: false, baseUrl: null, vpsHost: null, hasToken: Boolean(token), error: null };
-  }
-
+function readStoredVpsConfig() {
   try {
-    const parsed = new URL(rawUrl);
+    if (!fs.existsSync(VPS_CONFIG_FILE)) return null;
+    const raw = JSON.parse(fs.readFileSync(VPS_CONFIG_FILE, "utf8"));
+    if (!raw || typeof raw !== "object") return null;
+    return {
+      vpsMediaUrl: String(raw.vpsMediaUrl || "").trim(),
+      vpsMediaToken: String(raw.vpsMediaToken || "").trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function validateVpsUrl(rawUrl) {
+  const cleaned = String(rawUrl || "").trim();
+  if (!cleaned) {
+    return { valid: false, baseUrl: null, vpsHost: null, error: "VPS URL is required." };
+  }
+  try {
+    const parsed = new URL(cleaned);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return {
-        configured: false,
+        valid: false,
         baseUrl: null,
         vpsHost: null,
-        hasToken: Boolean(token),
-        error: "VPS_MEDIA_URL must use https:// or http://.",
+        error: "VPS URL must use https:// or http://.",
       };
     }
     if (process.env.ALLOW_PRIVATE_VPS_URL !== "true" && isPrivateOrLoopbackHost(parsed.hostname)) {
       return {
-        configured: false,
+        valid: false,
         baseUrl: null,
         vpsHost: null,
-        hasToken: Boolean(token),
-        error: "VPS_MEDIA_URL must point to a public domain or IP (e.g. https://paryatanambharati.com).",
+        error: "VPS URL must point to a public domain or IP (e.g. https://paryatanambharati.com).",
       };
     }
     const baseUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
-    return {
-      configured: true,
-      baseUrl,
-      vpsHost: parsed.host,
-      hasToken: Boolean(token),
-      error: null,
-    };
+    return { valid: true, baseUrl, vpsHost: parsed.host, error: null };
   } catch {
+    return { valid: false, baseUrl: null, vpsHost: null, error: "VPS URL is not a valid URL." };
+  }
+}
+
+function getEffectiveCredentials() {
+  const envUrl = String(process.env.VPS_MEDIA_URL || "").trim();
+  const envToken = String(process.env.VPS_MEDIA_TOKEN || "").trim();
+  const stored = readStoredVpsConfig();
+
+  const rawUrl = envUrl || stored?.vpsMediaUrl || "";
+  const token = envToken || stored?.vpsMediaToken || "";
+  const source = envUrl ? "env" : stored?.vpsMediaUrl ? "admin-ui" : "none";
+  return { rawUrl, token, source };
+}
+
+export function getVpsConfig() {
+  const { rawUrl, token, source } = getEffectiveCredentials();
+  if (!rawUrl) {
     return {
       configured: false,
       baseUrl: null,
       vpsHost: null,
       hasToken: Boolean(token),
-      error: "VPS_MEDIA_URL is not a valid URL.",
+      configSource: source,
+      error: null,
     };
   }
+
+  const checked = validateVpsUrl(rawUrl);
+  if (!checked.valid) {
+    return {
+      configured: false,
+      baseUrl: null,
+      vpsHost: null,
+      hasToken: Boolean(token),
+      configSource: source,
+      error: checked.error,
+    };
+  }
+
+  return {
+    configured: true,
+    baseUrl: checked.baseUrl,
+    vpsHost: checked.vpsHost,
+    hasToken: Boolean(token),
+    configSource: source,
+    error: null,
+  };
+}
+
+export async function saveVpsRuntimeConfig({ vpsMediaUrl, vpsMediaToken }) {
+  const checked = validateVpsUrl(vpsMediaUrl);
+  if (!checked.valid || !checked.baseUrl) {
+    throw new Error(checked.error || "Invalid VPS URL.");
+  }
+
+  const existing = readStoredVpsConfig();
+  const effectiveToken = String(vpsMediaToken || "").trim() || existing?.vpsMediaToken || "";
+  if (!effectiveToken) {
+    throw new Error("VPS upload token is required.");
+  }
+
+  // Test live VPS health before saving
+  const healthRes = await fetch(`${checked.baseUrl}/media-api/health`, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(6000),
+  }).catch(() => null);
+
+  if (!healthRes || !healthRes.ok) {
+    throw new Error(
+      `Could not reach ${checked.baseUrl}/media-api/health. Make sure vps-media-server/server.mjs is running and Nginx proxies /media-api/.`
+    );
+  }
+
+  fs.mkdirSync(path.dirname(VPS_CONFIG_FILE), { recursive: true });
+  const tmp = `${VPS_CONFIG_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(
+    tmp,
+    JSON.stringify(
+      {
+        vpsMediaUrl: checked.baseUrl,
+        vpsMediaToken: effectiveToken,
+        updatedAt: new Date().toISOString(),
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+  fs.renameSync(tmp, VPS_CONFIG_FILE);
+  invalidateVpsManifestCache();
+  return checkVpsHealth();
+}
+
+export function clearVpsRuntimeConfig() {
+  if (fs.existsSync(VPS_CONFIG_FILE)) {
+    fs.unlinkSync(VPS_CONFIG_FILE);
+  }
+  invalidateVpsManifestCache();
 }
 
 export function isVpsConfigured() {
@@ -82,7 +181,6 @@ export function normalizeVpsPhotoUrl(url, baseUrl) {
     return `${baseUrl}${trimmed}`;
   }
   if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-    // Re-host relative upload path onto configured baseUrl if needed
     return trimmed;
   }
   return `${baseUrl}/uploads/site-photos/${path.basename(trimmed)}`;
@@ -148,6 +246,7 @@ export async function checkVpsHealth() {
       storageMode: "local-fallback",
       vpsHost: cfg.vpsHost,
       hasToken: cfg.hasToken,
+      configSource: cfg.configSource,
       mediaCount: 0,
       error: cfg.error,
     };
@@ -167,6 +266,7 @@ export async function checkVpsHealth() {
         storageMode: "vps-connected",
         vpsHost: cfg.vpsHost,
         hasToken: cfg.hasToken,
+        configSource: cfg.configSource,
         tokenConfiguredOnVps: Boolean(data?.tokenConfigured),
         mediaCount: Number(data?.mediaCount ?? 0),
         error: null,
@@ -180,6 +280,7 @@ export async function checkVpsHealth() {
       storageMode: "vps-connected",
       vpsHost: cfg.vpsHost,
       hasToken: cfg.hasToken,
+      configSource: cfg.configSource,
       mediaCount: manifest.uploadedPhotos.length,
       error: null,
     };
@@ -190,6 +291,7 @@ export async function checkVpsHealth() {
       storageMode: "vps-error",
       vpsHost: cfg.vpsHost,
       hasToken: cfg.hasToken,
+      configSource: cfg.configSource,
       mediaCount: 0,
       error: err?.message || "Could not reach VPS media receiver.",
     };
@@ -198,12 +300,12 @@ export async function checkVpsHealth() {
 
 export async function pushUploadToVps(payload) {
   const cfg = getVpsConfig();
-  const token = String(process.env.VPS_MEDIA_TOKEN || "").trim();
+  const { token } = getEffectiveCredentials();
   if (!cfg.configured || !cfg.baseUrl) {
     throw new Error(cfg.error || "VPS_MEDIA_URL is not configured.");
   }
   if (!token) {
-    throw new Error("VPS_MEDIA_TOKEN is missing in server secrets.");
+    throw new Error("VPS_MEDIA_TOKEN is missing.");
   }
 
   const res = await fetch(`${cfg.baseUrl}/media-api/upload`, {
@@ -231,14 +333,34 @@ export async function pushUploadToVps(payload) {
   };
 }
 
+export async function pushMetadataToVps(updates) {
+  const cfg = getVpsConfig();
+  const { token } = getEffectiveCredentials();
+  if (!cfg.configured || !cfg.baseUrl || !token) return null;
+
+  const res = await fetch(`${cfg.baseUrl}/media-api/metadata`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ updates }),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!res.ok) return null;
+  invalidateVpsManifestCache();
+  return res.json().catch(() => null);
+}
+
 export async function pushSlotsToVps(slotAssignments) {
   const cfg = getVpsConfig();
-  const token = String(process.env.VPS_MEDIA_TOKEN || "").trim();
+  const { token } = getEffectiveCredentials();
   if (!cfg.configured || !cfg.baseUrl) {
     throw new Error(cfg.error || "VPS_MEDIA_URL is not configured.");
   }
   if (!token) {
-    throw new Error("VPS_MEDIA_TOKEN is missing in server secrets.");
+    throw new Error("VPS_MEDIA_TOKEN is missing.");
   }
 
   const normalizedInput = {};
@@ -274,12 +396,12 @@ export async function pushSlotsToVps(slotAssignments) {
 
 export async function deleteUploadFromVps(targetId) {
   const cfg = getVpsConfig();
-  const token = String(process.env.VPS_MEDIA_TOKEN || "").trim();
+  const { token } = getEffectiveCredentials();
   if (!cfg.configured || !cfg.baseUrl) {
     throw new Error(cfg.error || "VPS_MEDIA_URL is not configured.");
   }
   if (!token) {
-    throw new Error("VPS_MEDIA_TOKEN is missing in server secrets.");
+    throw new Error("VPS_MEDIA_TOKEN is missing.");
   }
 
   const res = await fetch(`${cfg.baseUrl}/media-api/uploads/${encodeURIComponent(targetId)}`, {

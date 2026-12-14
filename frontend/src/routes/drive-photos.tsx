@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
@@ -17,6 +18,7 @@ import {
   RotateCcw,
   Search,
   Server,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -25,6 +27,7 @@ import {
 } from "lucide-react";
 import { PageShell } from "@/components/site/PageShell";
 import { PageHero } from "@/components/site/PageHero";
+import { DuplicateReviewPanel } from "@/components/admin/DuplicateReviewPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -84,6 +87,12 @@ function DrivePhotosPage() {
     isSyncingWebsite,
     isCachingDrive,
     isSyncingVps,
+    isIdentifyingPhotos,
+    isSavingVpsConfig,
+    isScanningDuplicates,
+    isRemovingDuplicates,
+    duplicateScanResult,
+    needsIdentificationCount,
     driveSyncProgress,
     vpsSyncProgress,
     driveError,
@@ -105,6 +114,12 @@ function DrivePhotosPage() {
     disconnectGoogleDrive,
     refreshPhotos,
     refreshSiteMedia,
+    identifyAllPhotos,
+    scanDuplicates,
+    removeDuplicates,
+    clearDuplicateScan,
+    saveVpsConfig,
+    disconnectVpsConfig,
     syncToVps,
     uploadLocalPhotos,
     importGooglePhotosLink,
@@ -121,8 +136,16 @@ function DrivePhotosPage() {
   const [shareLink, setShareLink] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [showVpsGuide, setShowVpsGuide] = useState(false);
+  const [vpsUrlInput, setVpsUrlInput] = useState("https://paryatanambharati.com");
+  const [vpsTokenInput, setVpsTokenInput] = useState("");
   const [lightboxPhoto, setLightboxPhoto] = useState<UnifiedPhoto | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const heroImageUrl = useMemo(() => {
+    const landscapeReal = photos.find((p) => p.publicUrl && p.orientation === "landscape");
+    const anyReal = photos.find((p) => p.publicUrl);
+    return landscapeReal?.publicUrl || anyReal?.publicUrl || destHimalaya;
+  }, [photos]);
 
   const filteredPhotos = useMemo(() => {
     return photos.filter((p) => {
@@ -188,8 +211,8 @@ function DrivePhotosPage() {
       <PageHero
         eyebrow="Real Photography Studio"
         title="High-resolution photos for Paryatanam Bharati"
-        description="Upload photos directly from your computer or Google Photos, or sign in with Google Drive to rank and display high-resolution photography across the website."
-        image={destHimalaya}
+        description="Upload photos directly from your computer or Google Photos, identify scenes with AI, and sync everything straight to your Hostinger VPS."
+        image={heroImageUrl}
         crumbs={[{ label: "Home", to: "/" }, { label: "Real Photos" }]}
       />
 
@@ -328,15 +351,56 @@ function DrivePhotosPage() {
               )}
 
               {photos.length > 0 && (
-                <Button
-                  variant="hero"
-                  size="lg"
-                  onClick={handleAutoReplaceAll}
-                  disabled={isSyncingWebsite}
-                >
-                  <Wand2 className="h-4 w-4" />{" "}
-                  {isSyncingWebsite ? "Publishing to Site..." : "Replace All Website Pics"}
-                </Button>
+                <>
+                  <Button
+                    variant={needsIdentificationCount > 0 ? "default" : "outline"}
+                    size="lg"
+                    onClick={async () => {
+                      setUploadError(null);
+                      try {
+                        const res = await identifyAllPhotos(needsIdentificationCount === 0);
+                        setStatusMessage(
+                          `Identified ${res.identified} photo(s) out of ${res.total} and refreshed Galleries, Blogs, Testimonies, and Homepage slots!`
+                        );
+                      } catch (err: any) {
+                        setUploadError(err?.message || "Could not identify photos.");
+                      }
+                    }}
+                    disabled={isIdentifyingPhotos || isSyncingWebsite}
+                  >
+                    <Sparkles className={`h-4 w-4 ${isIdentifyingPhotos ? "animate-pulse" : ""}`} />
+                    {isIdentifyingPhotos
+                      ? "Identifying Photos..."
+                      : needsIdentificationCount > 0
+                      ? `Identify & Name All Photos (${needsIdentificationCount})`
+                      : "Re-Identify All Photos (AI)"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="lg"
+                    onClick={async () => {
+                      setUploadError(null);
+                      try {
+                        await scanDuplicates(2);
+                      } catch (err: any) {
+                        setUploadError(err?.message || "Could not scan for duplicates.");
+                      }
+                    }}
+                    disabled={isScanningDuplicates || isRemovingDuplicates || isIdentifyingPhotos}
+                  >
+                    <Copy className="h-4 w-4" />
+                    {isScanningDuplicates ? "Scanning..." : "Find Duplicates"}
+                  </Button>
+                  <Button
+                    variant="hero"
+                    size="lg"
+                    onClick={handleAutoReplaceAll}
+                    disabled={isSyncingWebsite}
+                  >
+                    <Wand2 className="h-4 w-4" />{" "}
+                    {isSyncingWebsite ? "Publishing to Site..." : "Replace All Website Pics"}
+                  </Button>
+                </>
               )}
             </div>
           </div>
@@ -371,9 +435,9 @@ function DrivePhotosPage() {
             </div>
           )}
 
-          {/* Hostinger VPS Storage Status & Setup Drawer */}
+          {/* Hostinger VPS Storage Status & Direct Connect Form */}
           <div
-            className={`rounded-xl border px-4 py-3.5 text-xs space-y-3 ${
+            className={`rounded-xl border px-4 py-4 text-xs space-y-3.5 ${
               storageMode === "vps-connected"
                 ? "border-emerald-500/30 bg-emerald-50/70 text-emerald-950"
                 : storageMode === "vps-error"
@@ -394,14 +458,14 @@ function DrivePhotosPage() {
                       ? `Permanent VPS Media Hosting Active (${vpsHost})`
                       : storageMode === "vps-error"
                       ? `VPS Connection Issue (${vpsHost})`
-                      : "Hostinger VPS Storage Ready to Connect (paryatanambharati.com)"}
+                      : "Connect Your Hostinger VPS Storage (paryatanambharati.com)"}
                   </p>
                   <p className="text-muted-foreground">
                     {storageMode === "vps-connected"
-                      ? "Uploads, Google Drive imports, and homepage slots are stored directly on your VPS over HTTPS and persist permanently across restarts."
+                      ? "Uploads, identified metadata, and homepage slots are synced directly on your VPS over HTTPS."
                       : storageMode === "vps-error"
-                      ? vpsError || "Could not reach your VPS receiver right now. Using local fallback until connection succeeds."
-                      : "Photos currently save locally + in browser backup. Add your VPS_MEDIA_URL and VPS_MEDIA_TOKEN secrets and run the lightweight receiver on your Hostinger VPS for permanent multi-device hosting."}
+                      ? vpsError || "Could not reach your VPS receiver right now. Using local storage until connection succeeds."
+                      : "Enter your VPS domain and upload token below to test live connectivity and push all real photos directly to your Hostinger VPS."}
                   </p>
                 </div>
               </div>
@@ -418,10 +482,10 @@ function DrivePhotosPage() {
                       try {
                         const result = await syncToVps();
                         setStatusMessage(
-                          `Synced ${result.synced} photo(s) to VPS storage (${result.total} total hosted on ${vpsHost || "your VPS"}).`
+                          `Pushed ${result.synced} photo(s) to VPS storage (${result.total} total hosted on ${vpsHost || "your VPS"}).`
                         );
                       } catch (err: any) {
-                        setUploadError(err?.message || "Failed to push backup photos to VPS.");
+                        setUploadError(err?.message || "Failed to push photos to VPS.");
                       }
                     }}
                   >
@@ -429,8 +493,20 @@ function DrivePhotosPage() {
                     {isSyncingVps
                       ? vpsSyncProgress
                         ? `Pushing ${vpsSyncProgress.synced}/${vpsSyncProgress.total}...`
-                        : "Syncing to VPS..."
-                      : "Push Backup to VPS"}
+                        : "Pushing to VPS..."
+                      : `Push All ${photos.length} Photos to VPS`}
+                  </Button>
+                )}
+
+                {storageMode === "vps-connected" && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={isSavingVpsConfig}
+                    onClick={() => disconnectVpsConfig()}
+                  >
+                    Disconnect VPS
                   </Button>
                 )}
 
@@ -452,23 +528,68 @@ function DrivePhotosPage() {
                     </>
                   ) : (
                     <>
-                      VPS Setup Steps <ChevronDown className="h-3.5 w-3.5" />
+                      VPS Receiver Setup <ChevronDown className="h-3.5 w-3.5" />
                     </>
                   )}
                 </Button>
               </div>
             </div>
 
+            {storageMode !== "vps-connected" && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setUploadError(null);
+                  try {
+                    const health = await saveVpsConfig(vpsUrlInput, vpsTokenInput);
+                    setVpsTokenInput("");
+                    setStatusMessage(
+                      `Connected to VPS (${health.vpsHost || vpsUrlInput}). Click "Push All Photos to VPS" to upload your library.`
+                    );
+                  } catch (err: any) {
+                    setUploadError(err?.message || "Could not connect to VPS.");
+                  }
+                }}
+                className="grid grid-cols-1 gap-2 sm:grid-cols-[1.2fr_1fr_auto] pt-1"
+              >
+                <Input
+                  type="url"
+                  required
+                  value={vpsUrlInput}
+                  onChange={(e) => setVpsUrlInput(e.target.value)}
+                  placeholder="https://paryatanambharati.com"
+                  className="h-9 bg-background text-xs"
+                />
+                <Input
+                  type="password"
+                  required
+                  value={vpsTokenInput}
+                  onChange={(e) => setVpsTokenInput(e.target.value)}
+                  placeholder="VPS_MEDIA_TOKEN secret"
+                  className="h-9 bg-background text-xs"
+                />
+                <Button
+                  type="submit"
+                  variant="default"
+                  size="sm"
+                  className="h-9"
+                  disabled={isSavingVpsConfig || !vpsUrlInput.trim() || !vpsTokenInput.trim()}
+                >
+                  <Server className="h-3.5 w-3.5" />
+                  {isSavingVpsConfig ? "Testing VPS..." : "Connect & Test VPS"}
+                </Button>
+              </form>
+            )}
+
             {showVpsGuide && (
               <div className="rounded-lg border border-border bg-background p-3.5 space-y-2.5 text-[11px] leading-relaxed text-muted-foreground">
                 <p className="font-semibold text-foreground">
-                  Quick Hostinger VPS Setup (paryatanambharati.com)
+                  Quick Hostinger VPS Receiver Commands (paryatanambharati.com)
                 </p>
                 <ol className="list-decimal pl-4 space-y-1.5">
                   <li>
-                    On your VPS, create the persistent media folder and run{" "}
-                    <code>vps-media-server/server.mjs</code> with PM2 using your chosen{" "}
-                    <code>VPS_MEDIA_TOKEN</code> secret.
+                    Create the media folder and start <code>vps-media-server/server.mjs</code> with PM2 using your{" "}
+                    <code>VPS_MEDIA_TOKEN</code> secret (stored strictly on the server).
                   </li>
                   <li>
                     Add the <code>/uploads/site-photos/</code> and <code>/media-api/</code> blocks from{" "}
@@ -477,9 +598,8 @@ function DrivePhotosPage() {
                     <code>sudo nginx -t &amp;&amp; sudo systemctl reload nginx</code>.
                   </li>
                   <li>
-                    In AI Studio <strong>Settings → Secrets</strong>, set{" "}
-                    <code>VPS_MEDIA_URL=https://paryatanambharati.com</code> and{" "}
-                    <code>VPS_MEDIA_TOKEN</code> (matching step 1), then refresh.
+                    Enter <code>https://paryatanambharati.com</code> and your token above, click{" "}
+                    <strong>Connect &amp; Test VPS</strong>, then click <strong>Push All Photos to VPS</strong>.
                   </li>
                 </ol>
               </div>
@@ -646,6 +766,22 @@ function DrivePhotosPage() {
             </div>
           )}
         </div>
+
+        <DuplicateReviewPanel
+          scanResult={duplicateScanResult}
+          isScanning={isScanningDuplicates}
+          isRemoving={isRemovingDuplicates}
+          onRemoveSelected={async (removeIds, slotTransfers) => {
+            const res = await removeDuplicates(removeIds, slotTransfers);
+            setStatusMessage(
+              `Removed ${res.removedCount} duplicate photo(s). ${res.remainingCount} unique real photo(s) remain across Galleries, Blogs, and the Hero Marquee.`
+            );
+          }}
+          onRescan={async () => {
+            await scanDuplicates(2);
+          }}
+          onClose={clearDuplicateScan}
+        />
 
         {/* Active Website Image Slots Overview */}
         <div className="surface-card p-6 space-y-5">
@@ -856,6 +992,11 @@ function DrivePhotosPage() {
                         <p className="text-sm font-semibold text-foreground truncate" title={photo.name}>
                           {photo.name}
                         </p>
+                        {(photo.aiCategory || photo.aiLocation) && (
+                          <p className="mt-0.5 truncate text-[11px] font-medium text-primary">
+                            {[photo.aiCategory, photo.aiLocation].filter(Boolean).join(" · ")}
+                          </p>
+                        )}
                         <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
                           {photo.width > 0 && (
                             <span>

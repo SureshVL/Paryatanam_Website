@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AdminShell } from "@/components/admin/AdminShell";
+import { DuplicateReviewPanel } from "@/components/admin/DuplicateReviewPanel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -19,10 +20,12 @@ import {
   Wand2,
   RefreshCw,
   CheckCircle2,
+  Copy,
   Upload,
   Link2,
   AlertCircle,
   Server,
+  Sparkles,
 } from "lucide-react";
 import destKerala from "@/assets/dest-kerala.jpg";
 import destLadakh from "@/assets/dest-ladakh.jpg";
@@ -65,6 +68,8 @@ function GalleryPage() {
   const [assignedNotice, setAssignedNotice] = useState<string | null>(null);
   const [shareLink, setShareLink] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
+  const [vpsUrlInput, setVpsUrlInput] = useState("https://paryatanambharati.com");
+  const [vpsTokenInput, setVpsTokenInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const {
@@ -74,6 +79,12 @@ function GalleryPage() {
     isLoadingPhotos,
     isUploading,
     isSyncingWebsite,
+    isIdentifyingPhotos,
+    isSavingVpsConfig,
+    isScanningDuplicates,
+    isRemovingDuplicates,
+    duplicateScanResult,
+    needsIdentificationCount,
     driveError,
     storageMode,
     vpsHost,
@@ -85,6 +96,11 @@ function GalleryPage() {
     setSelectedFolderId,
     connectGoogleDrive,
     refreshPhotos,
+    identifyAllPhotos,
+    scanDuplicates,
+    removeDuplicates,
+    clearDuplicateScan,
+    saveVpsConfig,
     syncToVps,
     uploadLocalPhotos,
     importGooglePhotosLink,
@@ -110,18 +126,59 @@ function GalleryPage() {
             <Link to="/drive-photos">Open Real Photo Studio</Link>
           </Button>
           {photos.length > 0 && (
-            <Button
-              variant="hero"
-              size="sm"
-              onClick={async () => {
-                const count = await autoAssignBestHighResPhotos();
-                setAssignedNotice(`Published high-res photos to ${count} homepage slots.`);
-              }}
-              disabled={isSyncingWebsite}
-            >
-              <Wand2 className="mr-1 h-4 w-4" />{" "}
-              {isSyncingWebsite ? "Publishing..." : "Replace All Website Pics"}
-            </Button>
+            <>
+              <Button
+                variant={needsIdentificationCount > 0 ? "default" : "outline"}
+                size="sm"
+                disabled={isIdentifyingPhotos || isSyncingWebsite}
+                onClick={async () => {
+                  setImportError(null);
+                  try {
+                    const res = await identifyAllPhotos(needsIdentificationCount === 0);
+                    setAssignedNotice(
+                      `Identified ${res.identified} photo(s) out of ${res.total} and updated Galleries, Blogs, and Website slots.`
+                    );
+                  } catch (err: any) {
+                    setImportError(err?.message || "Failed to identify photos.");
+                  }
+                }}
+              >
+                <Sparkles className="mr-1 h-4 w-4" />
+                {isIdentifyingPhotos
+                  ? "Identifying..."
+                  : needsIdentificationCount > 0
+                  ? `Identify Photos (${needsIdentificationCount})`
+                  : "Re-Identify Photos"}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isScanningDuplicates || isRemovingDuplicates || isIdentifyingPhotos}
+                onClick={async () => {
+                  setImportError(null);
+                  try {
+                    await scanDuplicates(2);
+                  } catch (err: any) {
+                    setImportError(err?.message || "Failed to scan for duplicates.");
+                  }
+                }}
+              >
+                <Copy className="mr-1 h-4 w-4" />
+                {isScanningDuplicates ? "Scanning..." : "Find Duplicates"}
+              </Button>
+              <Button
+                variant="hero"
+                size="sm"
+                onClick={async () => {
+                  const count = await autoAssignBestHighResPhotos();
+                  setAssignedNotice(`Published high-res photos to ${count} homepage slots.`);
+                }}
+                disabled={isSyncingWebsite}
+              >
+                <Wand2 className="mr-1 h-4 w-4" />{" "}
+                {isSyncingWebsite ? "Publishing..." : "Replace All Website Pics"}
+              </Button>
+            </>
           )}
         </>
       }
@@ -135,6 +192,26 @@ function GalleryPage() {
           <Link to="/" className="font-semibold underline">
             View Homepage →
           </Link>
+        </div>
+      )}
+
+      {(isScanningDuplicates || duplicateScanResult) && (
+        <div className="mb-6">
+          <DuplicateReviewPanel
+            scanResult={duplicateScanResult}
+            isScanning={isScanningDuplicates}
+            isRemoving={isRemovingDuplicates}
+            onRemoveSelected={async (removeIds, slotTransfers) => {
+              const res = await removeDuplicates(removeIds, slotTransfers);
+              setAssignedNotice(
+                `Removed ${res.removedCount} duplicate photo(s). ${res.remainingCount} unique photos remain.`
+              );
+            }}
+            onRescan={async () => {
+              await scanDuplicates(2);
+            }}
+            onClose={clearDuplicateScan}
+          />
         </div>
       )}
 
@@ -183,8 +260,8 @@ function GalleryPage() {
             </div>
             <p className="text-[11px] text-muted-foreground leading-relaxed">
               {storageMode === "vps-connected"
-                ? "Uploads push straight to your Hostinger VPS."
-                : "Configure VPS_MEDIA_URL & VPS_MEDIA_TOKEN in Real Photo Studio for permanent VPS hosting."}
+                ? "Uploads & metadata push straight to your Hostinger VPS."
+                : "Connect your VPS below to store all real photos on paryatanambharati.com."}
             </p>
             {storageMode === "vps-connected" ? (
               <Button
@@ -198,12 +275,49 @@ function GalleryPage() {
                   setAssignedNotice(`Synced ${res.synced} photo(s) to ${vpsHost || "VPS"}.`);
                 }}
               >
-                {isSyncingVps ? "Syncing..." : "Push Backup to VPS"}
+                {isSyncingVps ? "Syncing..." : `Push ${photos.length} Photos to VPS`}
               </Button>
             ) : (
-              <Button asChild variant="outline" size="sm" className="w-full h-7 text-[11px]">
-                <Link to="/drive-photos">Connect Hostinger VPS →</Link>
-              </Button>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setImportError(null);
+                  try {
+                    const h = await saveVpsConfig(vpsUrlInput, vpsTokenInput);
+                    setVpsTokenInput("");
+                    setAssignedNotice(`Connected to ${h.vpsHost || vpsUrlInput}. Ready to push photos.`);
+                  } catch (err: any) {
+                    setImportError(err?.message || "Failed to connect VPS.");
+                  }
+                }}
+                className="space-y-1.5 pt-1"
+              >
+                <Input
+                  type="url"
+                  required
+                  value={vpsUrlInput}
+                  onChange={(e) => setVpsUrlInput(e.target.value)}
+                  placeholder="https://paryatanambharati.com"
+                  className="h-7 text-[11px] bg-background"
+                />
+                <Input
+                  type="password"
+                  required
+                  value={vpsTokenInput}
+                  onChange={(e) => setVpsTokenInput(e.target.value)}
+                  placeholder="VPS_MEDIA_TOKEN"
+                  className="h-7 text-[11px] bg-background"
+                />
+                <Button
+                  type="submit"
+                  variant="outline"
+                  size="sm"
+                  className="w-full h-7 text-[11px]"
+                  disabled={isSavingVpsConfig || !vpsUrlInput.trim() || !vpsTokenInput.trim()}
+                >
+                  {isSavingVpsConfig ? "Testing VPS..." : "Connect & Test VPS"}
+                </Button>
+              </form>
             )}
           </div>
 

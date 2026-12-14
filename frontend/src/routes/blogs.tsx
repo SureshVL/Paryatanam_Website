@@ -54,12 +54,18 @@ function BlogsPage() {
     ? filteredBlogs
     : filteredBlogs.filter((blog) => !blog.featured && !blog.trending);
 
+  const heroBannerImg = useMemo(() => {
+    const landscape = blogs.find((b) => b.orientation === "landscape") ?? featured;
+    return landscape ? resolveBlogImg(landscape.image) : undefined;
+  }, [blogs, featured]);
+
   return (
     <PageShell>
       <PageHero
         eyebrow="Travel Journal"
         title="Stories from across Bharat"
         description={`Short field notes and photo essays from our ${blogs.length || ""} real journeys across Kashmir, Sikkim, the Himalayas, and South Indian heritage.`}
+        image={heroBannerImg}
         crumbs={[{ label: "Home", to: "/" }, { label: "Blogs" }]}
       />
       <section className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">

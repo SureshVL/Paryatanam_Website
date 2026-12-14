@@ -475,7 +475,17 @@ function DriveGalleryShowcase() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3 shrink-0">
-            {needsAuth ? (
+            {photos.length > 0 && (
+              <Button
+                variant="hero"
+                onClick={() => autoAssignBestHighResPhotos()}
+                disabled={isLoadingPhotos || isSyncingWebsite}
+              >
+                <Wand2 className="h-4 w-4" />{" "}
+                {isSyncingWebsite ? "Publishing..." : "Match Best Photos Across Site"}
+              </Button>
+            )}
+            {needsAuth && (
               <GoogleSignInButton
                 onClick={() => connectGoogleDrive(preferredAccountEmail)}
                 disabled={isConnecting}
@@ -487,15 +497,6 @@ function DriveGalleryShowcase() {
                     : "Sign in with Google"
                 }
               />
-            ) : (
-              <Button
-                variant="hero"
-                onClick={() => autoAssignBestHighResPhotos()}
-                disabled={photos.length === 0 || isLoadingPhotos || isSyncingWebsite}
-              >
-                <Wand2 className="h-4 w-4" />{" "}
-                {isSyncingWebsite ? "Publishing..." : "Match Best Photos Across Site"}
-              </Button>
             )}
             <Button asChild variant="outline">
               <Link to="/gallery">

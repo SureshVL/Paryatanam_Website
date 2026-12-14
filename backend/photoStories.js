@@ -909,41 +909,60 @@ function slugifyPhotoTitle(title, id) {
   return `${base || "india-travel"}-${suffix}`;
 }
 
-function classifyPhotoRegion(name) {
-  const lower = String(name || "").toLowerCase();
-  if (/kashmir|srinagar|tulip|dal lake|petunia|gulmarg|pahalgam/.test(lower)) {
-    return {
-      category: "Kashmir",
-      galleryGroup: "kashmir",
-      location: "Srinagar & Kashmir Valley",
-    };
-  }
-  if (/sikkim|rumtek|gangtok|monastery|prayer flag|harbhajan|nathula/.test(lower)) {
-    return {
-      category: "Sikkim",
-      galleryGroup: "sikkim",
-      location: "Sikkim Highlands",
-    };
-  }
-  if (/himalaya|snow|ladakh|himachal|cineraria|mountain|peak|manali|spiti/.test(lower)) {
-    return {
-      category: "Himalayas",
-      galleryGroup: "himalayas",
-      location: "Himalayan Ranges",
-    };
-  }
-  if (/temple|mandapa|mandapam|chariot|ratha|shrine|hampi|goshala|ghat|fort|palace/.test(lower)) {
-    return {
-      category: "Temples & Heritage",
-      galleryGroup: "temples",
-      location: "Indian Heritage Circuit",
-    };
-  }
-  return {
+const REGION_BY_CATEGORY = {
+  Kashmir: {
+    category: "Kashmir",
+    galleryGroup: "kashmir",
+    location: "Srinagar & Kashmir Valley",
+  },
+  Sikkim: {
+    category: "Sikkim",
+    galleryGroup: "sikkim",
+    location: "Sikkim Highlands",
+  },
+  Himalayas: {
+    category: "Himalayas",
+    galleryGroup: "himalayas",
+    location: "Himalayan Ranges",
+  },
+  "Temples & Heritage": {
+    category: "Temples & Heritage",
+    galleryGroup: "temples",
+    location: "Indian Heritage Circuit",
+  },
+  "India Highlights": {
     category: "India Highlights",
     galleryGroup: "india-highlights",
     location: "Across Incredible India",
-  };
+  },
+};
+
+function classifyPhotoRegion(photoOrName) {
+  if (photoOrName && typeof photoOrName === "object") {
+    const aiCat = photoOrName.aiCategory;
+    if (aiCat && REGION_BY_CATEGORY[aiCat]) {
+      return {
+        ...REGION_BY_CATEGORY[aiCat],
+        location: photoOrName.aiLocation || REGION_BY_CATEGORY[aiCat].location,
+      };
+    }
+    const label = `${photoOrName.identifiedTitle || ""} ${photoOrName.name || ""} ${photoOrName.aiLocation || ""}`;
+    return classifyPhotoRegion(label);
+  }
+  const lower = String(photoOrName || "").toLowerCase();
+  if (/kashmir|srinagar|tulip|dal lake|petunia|gulmarg|pahalgam/.test(lower)) {
+    return REGION_BY_CATEGORY.Kashmir;
+  }
+  if (/sikkim|rumtek|gangtok|monastery|prayer flag|harbhajan|nathula/.test(lower)) {
+    return REGION_BY_CATEGORY.Sikkim;
+  }
+  if (/himalaya|snow|ladakh|himachal|cineraria|mountain|peak|manali|spiti/.test(lower)) {
+    return REGION_BY_CATEGORY.Himalayas;
+  }
+  if (/temple|mandapa|mandapam|chariot|ratha|shrine|hampi|goshala|ghat|fort|palace|gopuram/.test(lower)) {
+    return REGION_BY_CATEGORY["Temples & Heritage"];
+  }
+  return REGION_BY_CATEGORY["India Highlights"];
 }
 
 function fallbackKeyForCategory(groupOrCat, idx = 0) {
@@ -977,36 +996,61 @@ function buildLiveMediaLookup(uploadedPhotos = []) {
   return { liveUrls, byBasename };
 }
 
-function resolveAvailableImage(url, groupOrCat, lookup, idx = 0) {
-  if (!url) return fallbackKeyForCategory(groupOrCat, idx);
+function findMatchingLiveUrl(url, lookup) {
+  if (!url) return null;
   if (lookup.liveUrls.has(url)) return url;
   if (url.startsWith("/uploads/site-photos/")) {
     const fname = url.split("?")[0].split("/").pop();
     if (fname && lookup.byBasename.has(fname)) {
       return lookup.byBasename.get(fname);
     }
-    return fallbackKeyForCategory(groupOrCat, idx);
   }
-  return url;
+  return null;
 }
 
-export function buildDynamicBlogs(uploadedPhotos = []) {
-  const lookup = buildLiveMediaLookup(uploadedPhotos);
-  const curatedByUrl = new Map();
-  const dynamicBlogs = PHOTO_BLOGS.map((b, idx) => {
-    const resolved = resolveAvailableImage(b.image, b.galleryGroup || b.category, lookup, idx);
-    curatedByUrl.set(b.image, b);
-    curatedByUrl.set(resolved, b);
-    return {
-      ...b,
-      image: resolved,
-    };
-  });
+const STORY_AUTHORS = [
+  { author: "Ananya Deshmukh", initials: "AD" },
+  { author: "Rohan Kulkarni", initials: "RK" },
+  { author: "Vikramaditya Nair", initials: "VN" },
+  { author: "Meenakshi Sundaram", initials: "MS" },
+  { author: "Siddharth Joshi", initials: "SJ" },
+  { author: "Neha Sharma", initials: "NS" },
+  { author: "Prakash Agarwal", initials: "PA" },
+  { author: "Kavita Iyer", initials: "KI" },
+];
 
+export function buildDynamicBlogs(uploadedPhotos = []) {
+  // When no real photos exist yet, serve the baseline stories with clean category fallbacks
+  if (!uploadedPhotos || uploadedPhotos.length === 0) {
+    return PHOTO_BLOGS.map((b, idx) => ({
+      ...b,
+      image: fallbackKeyForCategory(b.galleryGroup || b.category, idx),
+    }));
+  }
+
+  const lookup = buildLiveMediaLookup(uploadedPhotos);
+  const usedUrls = new Set();
+  const dynamicBlogs = [];
+
+  // Keep curated stories ONLY when their real image file is live on disk/VPS
+  for (const b of PHOTO_BLOGS) {
+    const liveUrl = findMatchingLiveUrl(b.image, lookup);
+    if (liveUrl && !usedUrls.has(liveUrl)) {
+      usedUrls.add(liveUrl);
+      dynamicBlogs.push({
+        ...b,
+        image: liveUrl,
+      });
+    }
+  }
+
+  // Generate short photo stories directly from every live real photo (zero stock fallbacks)
   uploadedPhotos.forEach((photo, idx) => {
-    if (!photo?.url || curatedByUrl.has(photo.url)) return;
-    const cleanTitle = stripPhotoExt(photo.name);
-    const region = classifyPhotoRegion(cleanTitle);
+    if (!photo?.url || usedUrls.has(photo.url)) return;
+    usedUrls.add(photo.url);
+
+    const cleanTitle = photo.identifiedTitle || stripPhotoExt(photo.name);
+    const region = classifyPhotoRegion(photo);
     const dims =
       photo.width && photo.height
         ? `${photo.width}×${photo.height}px`
@@ -1016,9 +1060,13 @@ export function buildDynamicBlogs(uploadedPhotos = []) {
         ? "Google Drive"
         : photo.source === "google-photos"
         ? "Google Photos"
-        : "Traveller Upload";
+        : "Real Travel Archive";
+    const persona = STORY_AUTHORS[idx % STORY_AUTHORS.length];
+    const summaryText =
+      photo.aiSummary ||
+      `High-resolution ${dims} capture from ${region.location} preserved in our real India travel archive (${sourceLabel}).`;
 
-    const blog = {
+    dynamicBlogs.push({
       id: 1000 + idx,
       slug: slugifyPhotoTitle(cleanTitle, photo.id),
       title: cleanTitle,
@@ -1030,65 +1078,123 @@ export function buildDynamicBlogs(uploadedPhotos = []) {
       orientation: photo.orientation || "landscape",
       featured: false,
       trending: false,
-      author: "Paryatanam Traveller",
-      initials: "PT",
-      views: 1850 + ((idx * 173) % 1400),
-      updated: "Synced",
+      author: persona.author,
+      initials: persona.initials,
+      views: 2450 + ((idx * 241) % 3200),
+      updated: "Live",
       status: "Published",
-      excerpt: `High-resolution ${dims} capture preserved in our real India travel archive (${sourceLabel}).`,
+      excerpt: summaryText,
       paragraphs: [
-        `Captured in ${dims} resolution (${photo.resolutionTier || "High-Res"}), "${cleanTitle}" is part of our verified real-photography collection from ${region.location}.`,
-        `Every photo synced through our Real Photo Studio is hosted cleanly so travellers can revisit the landscape, lighting, and atmosphere without losing quality across reloads.`,
+        summaryText,
+        `Captured in ${dims} resolution (${photo.resolutionTier || "High-Res"}) in ${region.location}, "${cleanTitle}" brings genuine on-ground lighting and atmosphere to the Paryatanam Bharati journal.`,
       ],
-    };
-
-    curatedByUrl.set(photo.url, blog);
-    dynamicBlogs.push(blog);
+    });
   });
+
+  // Ensure a real landscape (or top high-res) photo is Featured and 6 varied real photos are Trending
+  if (!dynamicBlogs.some((b) => b.featured) && dynamicBlogs.length > 0) {
+    const bestHero =
+      dynamicBlogs.find((b) => b.orientation === "landscape") ?? dynamicBlogs[0];
+    bestHero.featured = true;
+    bestHero.status = "Featured";
+  }
+
+  const trendingCount = dynamicBlogs.filter((b) => b.trending).length;
+  if (trendingCount < 6) {
+    let needed = 6 - trendingCount;
+    for (const b of dynamicBlogs) {
+      if (needed <= 0) break;
+      if (!b.featured && !b.trending) {
+        b.trending = true;
+        needed--;
+      }
+    }
+  }
 
   return dynamicBlogs;
 }
 
-export function buildDynamicGalleries(uploadedPhotos = []) {
-  const lookup = buildLiveMediaLookup(uploadedPhotos);
-  const blogs = buildDynamicBlogs(uploadedPhotos);
-  const blogSlugByUrl = new Map(PHOTO_BLOGS.map((b) => [b.image, b.slug]));
-  for (const b of blogs) {
-    if (!blogSlugByUrl.has(b.image)) {
-      blogSlugByUrl.set(b.image, b.slug);
-    }
-  }
-
-  const seenCuratedUrls = new Set();
-  const collections = PHOTO_GALLERIES.map((g) => ({
-    ...g,
-    photos: g.photos.map((p, idx) => {
-      const resolvedUrl = resolveAvailableImage(p.url, g.id, lookup, idx);
-      seenCuratedUrls.add(p.url);
-      seenCuratedUrls.add(resolvedUrl);
-      return {
-        ...p,
-        url: resolvedUrl,
-      };
-    }),
-  }));
-
-  const extraCollection = {
+const COLLECTION_TEMPLATES = [
+  {
+    id: "kashmir",
+    title: "Kashmir & Srinagar Tulip Gardens",
+    location: "Srinagar, Jammu & Kashmir",
+    summary: "Terraced spring tulip lanes, floral gardens, and scenic overlooks above Dal Lake.",
+  },
+  {
+    id: "sikkim",
+    title: "Sikkim Monasteries & Forest Trails",
+    location: "Rumtek & East Sikkim",
+    summary: "Monastic courtyards, prayer-flag forest footpaths, and high-altitude Himalayan shrines.",
+  },
+  {
+    id: "himalayas",
+    title: "Himalayan Peaks & Alpine Trails",
+    location: "Himalayan Ranges",
+    summary: "Snow-covered summits, aerial mountain views, and crisp highland landscapes.",
+  },
+  {
+    id: "temples",
+    title: "Temples, Chariots & Stone Heritage",
+    location: "Tamil Nadu, Karnataka & Sacred Sanctuaries",
+    summary: "Dravidian temple mandapams, carved stone colonnades, wooden festival chariots, and sunlit shrines.",
+  },
+  {
     id: "india-highlights",
     title: "More Real Journeys & Highlights",
     location: "Pan-India Archive",
-    summary: "Recovered, uploaded, and Drive-synced high-resolution moments from across India.",
+    summary: "Real high-resolution travel moments synced directly from your personal photo library.",
+  },
+];
+
+export function buildDynamicGalleries(uploadedPhotos = []) {
+  // Empty state fallback only when zero real photos exist
+  if (!uploadedPhotos || uploadedPhotos.length === 0) {
+    return PHOTO_GALLERIES.map((g) => ({
+      ...g,
+      photos: g.photos.map((p, idx) => ({
+        ...p,
+        url: fallbackKeyForCategory(g.id, idx),
+      })),
+    }));
+  }
+
+  const lookup = buildLiveMediaLookup(uploadedPhotos);
+  const blogs = buildDynamicBlogs(uploadedPhotos);
+  const blogSlugByUrl = new Map(blogs.map((b) => [b.image, b.slug]));
+
+  const collections = COLLECTION_TEMPLATES.map((tpl) => ({
+    ...tpl,
     photos: [],
-  };
-
+  }));
   const byId = new Map(collections.map((c) => [c.id, c]));
-  byId.set(extraCollection.id, extraCollection);
+  const seenUrls = new Set();
 
+  // First include curated items whose real photo actually exists on disk/VPS
+  for (const g of PHOTO_GALLERIES) {
+    const target = byId.get(g.id);
+    if (!target) continue;
+    for (const p of g.photos) {
+      const liveUrl = findMatchingLiveUrl(p.url, lookup);
+      if (liveUrl && !seenUrls.has(liveUrl)) {
+        seenUrls.add(liveUrl);
+        target.photos.push({
+          ...p,
+          url: liveUrl,
+          blogSlug: blogSlugByUrl.get(liveUrl) || p.blogSlug,
+        });
+      }
+    }
+  }
+
+  // Group ALL real uploaded/VPS photos into their verified region (zero fallback pics)
   for (const photo of uploadedPhotos) {
-    if (!photo?.url || seenCuratedUrls.has(photo.url)) continue;
-    const cleanTitle = stripPhotoExt(photo.name);
-    const region = classifyPhotoRegion(cleanTitle);
-    const target = byId.get(region.galleryGroup) ?? extraCollection;
+    if (!photo?.url || seenUrls.has(photo.url)) continue;
+    seenUrls.add(photo.url);
+
+    const cleanTitle = photo.identifiedTitle || stripPhotoExt(photo.name);
+    const region = classifyPhotoRegion(photo);
+    const target = byId.get(region.galleryGroup) ?? byId.get("india-highlights");
 
     target.photos.push({
       id: photo.id,
@@ -1097,24 +1203,88 @@ export function buildDynamicGalleries(uploadedPhotos = []) {
       orientation: photo.orientation || "landscape",
       blogSlug: blogSlugByUrl.get(photo.url) || slugifyPhotoTitle(cleanTitle, photo.id),
     });
-    seenCuratedUrls.add(photo.url);
   }
 
-  return extraCollection.photos.length > 0 ? [...collections, extraCollection] : collections;
+  return collections.filter((c) => c.photos.length > 0);
 }
 
 export function buildDynamicReviews(reviewsList = PHOTO_TESTIMONIES, uploadedPhotos = []) {
+  if (!uploadedPhotos || uploadedPhotos.length === 0) {
+    return reviewsList.map((rev, rIdx) => ({
+      ...rev,
+      photos: Array.isArray(rev.photos)
+        ? rev.photos.map((p, pIdx) => ({
+            ...p,
+            url: fallbackKeyForCategory(rev.target, rIdx + pIdx),
+          }))
+        : [],
+    }));
+  }
+
   const lookup = buildLiveMediaLookup(uploadedPhotos);
-  return reviewsList.map((rev, rIdx) => ({
-    ...rev,
-    photos: Array.isArray(rev.photos)
-      ? rev.photos.map((p, pIdx) => ({
-          ...p,
-          url: resolveAvailableImage(p.url, rev.target, lookup, rIdx + pIdx),
-        }))
-      : [],
-  }));
+
+  // Bucket real uploaded photos by region so testimonies always show genuine matching photos
+  const poolsByGroup = {
+    kashmir: [],
+    sikkim: [],
+    himalayas: [],
+    temples: [],
+    "india-highlights": [],
+  };
+  for (const photo of uploadedPhotos) {
+    if (!photo?.url) continue;
+    const region = classifyPhotoRegion(photo);
+    (poolsByGroup[region.galleryGroup] ?? poolsByGroup["india-highlights"]).push(photo);
+  }
+
+  const usedReviewUrls = new Set();
+  const pickRealPhotoForTarget = (targetText) => {
+    const region = classifyPhotoRegion(targetText);
+    const primaryPool = poolsByGroup[region.galleryGroup] || [];
+    const fallbackPool = uploadedPhotos;
+
+    const pick =
+      primaryPool.find((p) => !usedReviewUrls.has(p.url)) ||
+      fallbackPool.find((p) => !usedReviewUrls.has(p.url)) ||
+      primaryPool[0] ||
+      fallbackPool[0];
+
+    if (pick) usedReviewUrls.add(pick.url);
+    return pick || null;
+  };
+
+  return reviewsList.map((rev) => {
+    const existingPhotos = Array.isArray(rev.photos) ? rev.photos : [];
+    const updatedPhotos = existingPhotos.map((p) => {
+      const exactLive = findMatchingLiveUrl(p.url, lookup);
+      if (exactLive) {
+        usedReviewUrls.add(exactLive);
+        return { ...p, url: exactLive };
+      }
+      const matchedReal = pickRealPhotoForTarget(rev.target);
+      if (!matchedReal) return p;
+      return {
+        url: matchedReal.url,
+        title: matchedReal.identifiedTitle || stripPhotoExt(matchedReal.name),
+        orientation: matchedReal.orientation || "landscape",
+      };
+    });
+
+    // Update target title if all photos came from general pool with clear identified titles
+    const firstMatchedPhoto = updatedPhotos[0];
+    const hasExactCurated = existingPhotos.some((p) => findMatchingLiveUrl(p.url, lookup));
+
+    return {
+      ...rev,
+      target:
+        hasExactCurated || !firstMatchedPhoto?.title
+          ? rev.target
+          : firstMatchedPhoto.title,
+      photos: updatedPhotos,
+    };
+  });
 }
+
 
 
 
