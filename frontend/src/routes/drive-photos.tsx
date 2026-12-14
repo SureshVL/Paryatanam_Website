@@ -78,6 +78,8 @@ function DrivePhotosPage() {
     isLoadingPhotos,
     isUploading,
     isSyncingWebsite,
+    isCachingDrive,
+    driveSyncProgress,
     driveError,
     preferredAccountEmail,
     setPreferredAccountEmail,
@@ -183,19 +185,33 @@ function DrivePhotosPage() {
         <div className="surface-card p-6 sm:p-8 space-y-6">
           <div className="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
             <div className="space-y-3 max-w-2xl">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge className="bg-emerald-50 text-emerald-700 hover:bg-emerald-50">
-                  {needsAuth ? "Google Drive Ready" : "Google Drive Connected"}
-                </Badge>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                <span className="font-medium text-emerald-700">
+                  {needsAuth ? "Server Archive Ready" : "Google Drive Connected"}
+                </span>
                 {photos.length > 0 && (
-                  <Badge className="bg-secondary/15 text-secondary hover:bg-secondary/15">
-                    {photos.length} High-Res Photos Ready
-                  </Badge>
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-foreground">
+                      {photos.length} High-Res Photos Saved
+                    </span>
+                  </>
                 )}
                 {assignedCount > 0 && (
-                  <Badge className="bg-royal-100 text-royal-700 hover:bg-royal-100">
-                    {assignedCount} / {WEBSITE_IMAGE_SLOTS.length} Website Slots Active
-                  </Badge>
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {assignedCount} / {WEBSITE_IMAGE_SLOTS.length} Website Slots Active
+                    </span>
+                  </>
+                )}
+                {isCachingDrive && driveSyncProgress && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-primary">
+                      Caching {driveSyncProgress.cached} / {driveSyncProgress.total} Drive photos for offline reloads...
+                    </span>
+                  </>
                 )}
               </div>
 

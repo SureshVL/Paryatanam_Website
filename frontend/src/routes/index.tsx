@@ -18,7 +18,6 @@ import {
   Mountain,
   PlaneTakeoff,
   Play,
-  Quote,
   Search,
   Ship,
   Sparkles,
@@ -35,6 +34,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { SiteHeader } from "@/components/site/SiteHeader";
 import { SiteFooter } from "@/components/site/SiteFooter";
 import { SmartImage } from "@/components/site/SmartImage";
@@ -44,6 +44,7 @@ import {
   type UnifiedPhoto,
   type WebsiteImageSlotKey,
 } from "@/lib/drive-media-context";
+import { getBlogs, getReviews, type ReviewPhoto } from "@/lib/api";
 
 import heroTaj from "@/assets/hero-taj.jpg";
 import heroTemple from "@/assets/hero-temple.jpg";
@@ -177,7 +178,7 @@ function HeroMarquee() {
         <div className="flex flex-wrap items-baseline gap-2.5 text-sm">
           <span className="text-overline text-secondary">Real India Showcase</span>
           <span aria-hidden="true" className="text-muted-foreground">·</span>
-          <span className="text-muted-foreground">
+          <span className="text-muted-foreground tabular-nums">
             {marqueePhotos.length} authentic high-resolution travel moments
           </span>
         </div>
@@ -496,9 +497,12 @@ function DriveGalleryShowcase() {
               </Button>
             )}
             <Button asChild variant="outline">
-              <Link to="/drive-photos">
-                Upload / Open Photo Studio <ArrowRight className="h-4 w-4" />
+              <Link to="/gallery">
+                View All Galleries ({photos.length}) <ArrowRight className="h-4 w-4" />
               </Link>
+            </Button>
+            <Button asChild variant="ghost">
+              <Link to="/drive-photos">Photo Studio</Link>
             </Button>
           </div>
         </div>
@@ -1105,110 +1109,223 @@ function BankingPartners() {
 
 /* ─────────────── TESTIMONIALS ─────────────── */
 function Testimonials() {
-  const quotes = [
-    {
-      name: "Ananya Sharma",
-      role: "Traveller · Bengaluru",
-      dest: "Kerala Backwaters",
-      rating: 5,
-      body: "The AI planner nailed the pace. We saw more of Kerala in 5 days than in past trips — without ever feeling rushed.",
-    },
-    {
-      name: "Raghav Menon",
-      role: "Photographer · Kochi",
-      dest: "Ladakh Expedition",
-      rating: 5,
-      body: "Verified local guides made the difference. Every homestay, every route — exactly as described. Fully trustworthy.",
-    },
-    {
-      name: "Meera Iyer",
-      role: "Teacher · Chennai",
-      dest: "Heritage Circuit — Rajasthan",
-      rating: 5,
-      body: "Booked a 40-student school tour. The government-backed permits and safety briefings put every parent at ease.",
-    },
-  ];
+  const { data: reviews = [] } = useQuery({
+    queryKey: ["reviews"],
+    queryFn: getReviews,
+  });
+  const [showAll, setShowAll] = useState(false);
+  const [previewPhoto, setPreviewPhoto] = useState<{
+    photo: ReviewPhoto;
+    author: string;
+    target: string;
+  } | null>(null);
+
+  const visibleReviews = showAll ? reviews : reviews.slice(0, 6);
+  const avgRating =
+    reviews.length > 0
+      ? (reviews.reduce((sum, r) => sum + r.rating, 0) / reviews.length).toFixed(1)
+      : "4.8";
+
   return (
     <section className="mx-auto max-w-7xl px-4 py-24 sm:px-6 lg:px-8">
       <SectionHeader
-        eyebrow="Traveller Stories"
-        title="Trusted by travellers across India"
+        eyebrow="Verified Traveller Experiences"
+        title="Real journeys, rated by travellers"
+        subtitle={`${avgRating} average rating across ${reviews.length || 8} photo-backed trips.`}
+        action={
+          <Button asChild variant="outline">
+            <Link to="/reviews/new">
+              Share your experience <ArrowRight className="h-4 w-4" />
+            </Link>
+          </Button>
+        }
       />
-      <div className="mt-14 grid gap-6 md:grid-cols-3">
-        {quotes.map((q) => (
-          <article key={q.name} className="surface-card hover-lift flex flex-col gap-5 p-7">
-            <Quote className="h-8 w-8 text-accent" />
-            <p className="text-base leading-relaxed text-foreground">"{q.body}"</p>
-            <div className="mt-auto flex items-center gap-3 border-t border-border pt-5">
-              <span className="grid h-11 w-11 place-items-center rounded-full bg-gradient-royal font-display text-sm font-semibold text-primary-foreground">
-                {q.name.charAt(0)}
-              </span>
-              <div className="flex-1">
-                <p className="text-sm font-semibold text-foreground">{q.name}</p>
-                <p className="text-xs text-muted-foreground">{q.role} · {q.dest}</p>
+      <div className="mt-12 grid gap-6 md:grid-cols-2 lg:grid-cols-3">
+        {visibleReviews.map((q) => {
+          const tripPhotos = q.photos ?? [];
+          return (
+            <article key={q.id} className="surface-card hover-lift flex flex-col overflow-hidden">
+              {tripPhotos.length > 0 && (
+                <div
+                  className={`grid gap-0.5 bg-border ${
+                    tripPhotos.length > 1 ? "grid-cols-2" : "grid-cols-1"
+                  }`}
+                >
+                  {tripPhotos.slice(0, 2).map((p, idx) => (
+                    <button
+                      key={`${q.id}-${idx}`}
+                      type="button"
+                      onClick={() =>
+                        setPreviewPhoto({ photo: p, author: q.author, target: q.target })
+                      }
+                      className="group relative aspect-[4/3] overflow-hidden bg-muted text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      title={p.title}
+                    >
+                      <img
+                        src={p.url}
+                        alt={p.title}
+                        loading="lazy"
+                        className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
+                          p.orientation === "portrait" ? "object-top" : "object-center"
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-1 flex-col gap-4 p-6">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1" aria-label={`${q.rating} out of 5 stars`}>
+                    {Array.from({ length: 5 }).map((_, i) => (
+                      <Star
+                        key={i}
+                        className={`h-4 w-4 ${
+                          i < q.rating ? "fill-accent text-accent" : "text-muted-foreground/30"
+                        }`}
+                      />
+                    ))}
+                    <span className="ml-1.5 text-xs font-semibold text-foreground tabular-nums">
+                      {q.rating.toFixed(1)}
+                    </span>
+                  </div>
+                  <span className="text-xs text-muted-foreground">{q.date}</span>
+                </div>
+
+                <p className="text-sm leading-relaxed text-foreground">"{q.excerpt}"</p>
+
+                <div className="mt-auto flex items-center gap-3 border-t border-border pt-4">
+                  <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-gradient-royal font-display text-xs font-semibold text-primary-foreground">
+                    {q.initials}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-foreground">
+                      {q.author}
+                      {q.city ? (
+                        <span className="font-normal text-muted-foreground"> · {q.city}</span>
+                      ) : null}
+                    </p>
+                    <p className="truncate text-xs text-muted-foreground">{q.target}</p>
+                  </div>
+                </div>
               </div>
-              <div className="flex gap-0.5">
-                {Array.from({ length: q.rating }).map((_, i) => (
-                  <Star key={i} className="h-3.5 w-3.5 fill-accent text-accent" />
-                ))}
-              </div>
-            </div>
-          </article>
-        ))}
+            </article>
+          );
+        })}
       </div>
+
+      {reviews.length > 6 && (
+        <div className="mt-8 text-center">
+          <Button variant="outline" onClick={() => setShowAll((v) => !v)}>
+            {showAll ? "Show fewer reviews" : `Show all ${reviews.length} reviews`}
+          </Button>
+        </div>
+      )}
+
+      {previewPhoto && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewPhoto(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative w-full max-w-3xl overflow-hidden rounded-xl border border-white/15 bg-charcoal text-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-white/10 px-5 py-3.5">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold">{previewPhoto.photo.title}</p>
+                <p className="text-xs text-white/70">
+                  Shared by {previewPhoto.author} · {previewPhoto.target}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewPhoto(null)}
+                aria-label="Close photo"
+                className="grid h-8 w-8 place-items-center rounded-full bg-white/10 hover:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex max-h-[75vh] items-center justify-center bg-black p-2">
+              <img
+                src={previewPhoto.photo.url}
+                alt={previewPhoto.photo.title}
+                className="max-h-[70vh] w-auto max-w-full object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
 
 /* ─────────────── BLOGS ─────────────── */
 function BlogsSection() {
-  const posts: Array<{
-    slotKey: WebsiteImageSlotKey;
-    image: string;
-    category: string;
-    read: string;
-    title: string;
-    excerpt: string;
-  }> = [
-    { slotKey: "destVaranasi", image: destVaranasi, category: "Culture", read: "8 min", title: "72 hours in Varanasi: a slow travel guide", excerpt: "Sunrise aartis, silk workshops and lassi at midnight — the eternal city, unhurried." },
-    { slotKey: "destHimalaya", image: destHimalaya, category: "Adventure", read: "12 min", title: "Trekking Hampta Pass for first-timers", excerpt: "Everything to pack, permits to carry, and how to acclimatise before the climb." },
-    { slotKey: "foodThali", image: foodThali, category: "Food", read: "6 min", title: "The vegetarian's map of South India", excerpt: "From Chettinad to Udupi — a region-by-region guide to India's greatest vegetarian traditions." },
-  ];
+  const { data: blogs = [] } = useQuery({
+    queryKey: ["blogs"],
+    queryFn: getBlogs,
+  });
+
+  const featuredPosts = blogs.slice(0, 3);
+
   return (
     <section className="bg-sand py-24">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
         <SectionHeader
           eyebrow="Travel Stories"
           title="From our journal"
-          subtitle="Notes from writers, historians and photographers on the road."
-          action={<Button variant="outline">All stories <ArrowRight className="h-4 w-4" /></Button>}
+          subtitle="Short field notes and real travel photos from journeys across India."
+          action={
+            <div className="flex flex-wrap gap-2">
+              <Button asChild variant="outline">
+                <Link to="/blogs">
+                  All {blogs.length} stories <ArrowRight className="h-4 w-4" />
+                </Link>
+              </Button>
+              <Button asChild variant="ghost">
+                <Link to="/gallery">Photo Galleries</Link>
+              </Button>
+            </div>
+          }
         />
         <div className="mt-14 grid gap-6 md:grid-cols-3">
-          {posts.map((p) => (
-            <article key={p.title} className="surface-card hover-lift overflow-hidden">
-              <div className="img-zoom aspect-[16/10]">
-                <SmartImage
-                  slotKey={p.slotKey}
-                  fallbackSrc={p.image}
+          {featuredPosts.map((p) => (
+            <Link
+              key={p.slug}
+              to={`/blogs/${p.slug}`}
+              className="surface-card hover-lift group block overflow-hidden"
+            >
+              <div className="img-zoom aspect-[16/10] bg-muted">
+                <img
+                  src={p.image.startsWith("/") ? p.image : heroTaj}
                   alt={p.title}
                   loading="lazy"
-                  width={800}
-                  height={500}
-                  className="h-full w-full object-cover"
+                  className={`h-full w-full object-cover ${
+                    p.orientation === "portrait" ? "object-top" : "object-center"
+                  }`}
                 />
               </div>
               <div className="p-6">
-                <div className="flex items-center gap-3 text-xs">
-                  <Badge className="bg-emerald-50 text-emerald-700 hover:bg-emerald-50">{p.category}</Badge>
-                  <span className="text-muted-foreground">{p.read} read</span>
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span className="font-medium text-secondary">{p.category}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{p.read} min read</span>
                 </div>
-                <h3 className="text-h4 mt-3 text-foreground">{p.title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{p.excerpt}</p>
-                <Button variant="ghost" size="sm" className="mt-4 -ml-3 text-primary hover:text-primary">
+                <h3 className="text-h4 mt-2.5 text-foreground">{p.title}</h3>
+                {p.excerpt && (
+                  <p className="mt-2 text-sm leading-relaxed text-muted-foreground line-clamp-2">
+                    {p.excerpt}
+                  </p>
+                )}
+                <span className="mt-4 inline-flex items-center gap-1 text-sm font-medium text-primary">
                   Read story <ChevronRight className="h-4 w-4" />
-                </Button>
+                </span>
               </div>
-            </article>
+            </Link>
           ))}
         </div>
       </div>

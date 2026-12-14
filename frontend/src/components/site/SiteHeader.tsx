@@ -28,6 +28,7 @@ const primaryNavLinks = [
 ];
 
 const exploreLinks = [
+  { label: "Photo Galleries", to: "/gallery" as const },
   { label: "Real Photos (Drive)", to: "/drive-photos" as const },
   { label: "States", to: "/states" as const },
   { label: "Temples", to: "/temples" as const },

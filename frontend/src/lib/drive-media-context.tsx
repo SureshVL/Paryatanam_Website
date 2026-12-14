@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { User } from "firebase/auth";
 import {
   classifyOrientation,
@@ -113,6 +114,8 @@ type DriveMediaContextValue = {
   isLoadingPhotos: boolean;
   isUploading: boolean;
   isSyncingWebsite: boolean;
+  isCachingDrive: boolean;
+  driveSyncProgress: { total: number; cached: number } | null;
   driveError: string | null;
   preferredAccountEmail: string;
   setPreferredAccountEmail: (email: string) => void;
@@ -214,6 +217,7 @@ async function prepareUploadPayload(file: File): Promise<{
 }
 
 export function DriveMediaProvider({ children }: { children: React.ReactNode }) {
+  const queryClient = useQueryClient();
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(() => getDriveAccessToken());
   const [needsAuth, setNeedsAuth] = useState<boolean>(() => !getDriveAccessToken());
@@ -221,6 +225,11 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
   const [isLoadingPhotos, setIsLoadingPhotos] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isSyncingWebsite, setIsSyncingWebsite] = useState(false);
+  const [isCachingDrive, setIsCachingDrive] = useState(false);
+  const [driveSyncProgress, setDriveSyncProgress] = useState<{
+    total: number;
+    cached: number;
+  } | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [preferredAccountEmail, setPreferredAccountEmailState] = useState<string>(() => {
     try {
@@ -248,6 +257,14 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
 
   const accessTokenRef = useRef<string | null>(accessToken);
   accessTokenRef.current = accessToken;
+  const uploadedPhotosRef = useRef<UploadedSitePhoto[]>(uploadedPhotos);
+  uploadedPhotosRef.current = uploadedPhotos;
+  const cachingInFlightRef = useRef<Set<string>>(new Set());
+
+  const invalidateStoryCaches = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["galleries"] });
+    queryClient.invalidateQueries({ queryKey: ["blogs"] });
+  }, [queryClient]);
 
   const setPreferredAccountEmail = useCallback((email: string) => {
     setPreferredAccountEmailState(email);
@@ -305,6 +322,92 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
     };
   }, []);
 
+  const cacheDrivePhotosToServer = useCallback(
+    async (loadedPhotos: DrivePhoto[], token: string) => {
+      const cachedDriveIds = new Set(
+        uploadedPhotosRef.current
+          .map((u) => u.driveFileId)
+          .filter((id): id is string => Boolean(id))
+      );
+
+      const pending = loadedPhotos.filter(
+        (d) => !cachedDriveIds.has(d.id) && !cachingInFlightRef.current.has(d.id)
+      );
+      if (pending.length === 0) return;
+
+      setIsCachingDrive(true);
+      setDriveSyncProgress({ total: pending.length, cached: 0 });
+      let completed = 0;
+      let anySaved = false;
+
+      const workerCount = 2;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < pending.length) {
+          const item = pending[cursor++];
+          if (!item || cachingInFlightRef.current.has(item.id)) continue;
+          cachingInFlightRef.current.add(item.id);
+
+          try {
+            const blob = await fetchDriveImageBlob(item.id, token, {
+              mimeType: item.mimeType,
+              thumbnailLink: item.thumbnailLink,
+            });
+            if (blob && blob.size >= 1024) {
+              const file = new File([blob], item.name, {
+                type: blob.type || item.mimeType || "image/jpeg",
+              });
+              const payload = await prepareUploadPayload(file).catch(async () => ({
+                filename: item.name,
+                mimeType: blob.type || "image/jpeg",
+                dataUrl: await blobToDataUrl(blob),
+                width: item.width,
+                height: item.height,
+              }));
+
+              const res = await fetch("/api/site-media/upload", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  ...payload,
+                  width: payload.width || item.width,
+                  height: payload.height || item.height,
+                  driveFileId: item.id,
+                  source: "drive",
+                }),
+              });
+              if (res.ok) {
+                const saved: UploadedSitePhoto = await res.json();
+                anySaved = true;
+                setUploadedPhotos((prev) =>
+                  prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
+                );
+              }
+            }
+          } catch {
+            // Skip unreachable Drive entry without blocking remaining photos
+          } finally {
+            cachingInFlightRef.current.delete(item.id);
+            completed++;
+            setDriveSyncProgress({ total: pending.length, cached: completed });
+          }
+        }
+      };
+
+      try {
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        if (anySaved) {
+          invalidateStoryCaches();
+        }
+      } finally {
+        setIsCachingDrive(false);
+        setDriveSyncProgress(null);
+      }
+    },
+    [invalidateStoryCaches]
+  );
+
   const loadDriveLibrary = useCallback(
     async (token: string, folderId = selectedFolderId, query = searchQuery) => {
       setIsLoadingPhotos(true);
@@ -318,6 +421,8 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         if (loadedFolders.length > 0) {
           setFolders(loadedFolders);
         }
+        // Automatically persist Drive photos to server storage so they survive reloads
+        void cacheDrivePhotosToServer(loadedPhotos, token);
         return loadedPhotos;
       } catch (err: any) {
         setDriveError(err?.message || "Could not fetch photos from Google Drive.");
@@ -326,7 +431,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         setIsLoadingPhotos(false);
       }
     },
-    [selectedFolderId, searchQuery]
+    [selectedFolderId, searchQuery, cacheDrivePhotosToServer]
   );
 
   useEffect(() => {
@@ -670,40 +775,45 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
             const existingIds = new Set(savedList.map((s) => s.id));
             return [...savedList, ...prev.filter((p) => !existingIds.has(p.id))];
           });
+          invalidateStoryCaches();
         }
         return savedList;
       } finally {
         setIsUploading(false);
       }
     },
-    []
+    [invalidateStoryCaches]
   );
 
-  const importGooglePhotosLink = useCallback(async (url: string) => {
-    setIsUploading(true);
-    setDriveError(null);
-    try {
-      const res = await fetch("/api/site-media/import-google-photos", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.message || "Could not import photos from that Google Photos link.");
-      }
-      const imported: UploadedSitePhoto[] = data.imported ?? [];
-      if (imported.length > 0) {
-        setUploadedPhotos((prev) => {
-          const existingIds = new Set(imported.map((s) => s.id));
-          return [...imported, ...prev.filter((p) => !existingIds.has(p.id))];
+  const importGooglePhotosLink = useCallback(
+    async (url: string) => {
+      setIsUploading(true);
+      setDriveError(null);
+      try {
+        const res = await fetch("/api/site-media/import-google-photos", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
         });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.message || "Could not import photos from that Google Photos link.");
+        }
+        const imported: UploadedSitePhoto[] = data.imported ?? [];
+        if (imported.length > 0) {
+          setUploadedPhotos((prev) => {
+            const existingIds = new Set(imported.map((s) => s.id));
+            return [...imported, ...prev.filter((p) => !existingIds.has(p.id))];
+          });
+          invalidateStoryCaches();
+        }
+        return imported;
+      } finally {
+        setIsUploading(false);
       }
-      return imported;
-    } finally {
-      setIsUploading(false);
-    }
-  }, []);
+    },
+    [invalidateStoryCaches]
+  );
 
   const deleteUploadedPhoto = useCallback(
     async (uploadId: string) => {
@@ -719,9 +829,10 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         } catch {
           // ignore
         }
+        invalidateStoryCaches();
       }
     },
-    []
+    [invalidateStoryCaches]
   );
 
   const assignPhotoToSlot = useCallback(
@@ -788,6 +899,8 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         isLoadingPhotos,
         isUploading,
         isSyncingWebsite,
+        isCachingDrive,
+        driveSyncProgress,
         driveError,
         preferredAccountEmail,
         setPreferredAccountEmail,

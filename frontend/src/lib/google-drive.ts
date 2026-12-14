@@ -134,27 +134,40 @@ export function classifyOrientation(width: number, height: number): DrivePhoto["
 }
 
 export async function fetchDriveFolders(accessToken: string): Promise<DriveFolder[]> {
-  const params = new URLSearchParams({
-    q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-    fields: "files(id, name)",
-    pageSize: "50",
-    orderBy: "name",
-    includeItemsFromAllDrives: "true",
-    supportsAllDrives: "true",
-  });
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to list Drive folders (${res.status})`);
+  const allFolders: DriveFolder[] = [];
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < 10; page++) {
+    const params = new URLSearchParams({
+      q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+      fields: "nextPageToken, files(id, name)",
+      pageSize: "100",
+      orderBy: "name",
+      includeItemsFromAllDrives: "true",
+      supportsAllDrives: "true",
+    });
+    if (pageToken) params.set("pageToken", pageToken);
+
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to list Drive folders (${res.status})`);
+    }
+    const data = await res.json();
+    if (Array.isArray(data.files)) {
+      allFolders.push(...data.files);
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
   }
-  const data = await res.json();
-  return data.files ?? [];
+
+  return allFolders;
 }
 
 export async function fetchHighResDrivePhotos(
   accessToken: string,
-  options?: { folderId?: string; searchQuery?: string; pageSize?: number }
+  options?: { folderId?: string; searchQuery?: string; pageSize?: number; maxPages?: number }
 ): Promise<DrivePhoto[]> {
   const clauses = ["mimeType contains 'image/'", "trashed = false"];
   if (options?.folderId && options.folderId !== "all") {
@@ -165,27 +178,38 @@ export async function fetchHighResDrivePhotos(
     clauses.push(`name contains '${safe}'`);
   }
 
-  const params = new URLSearchParams({
-    q: clauses.join(" and "),
-    fields:
-      "files(id,name,mimeType,size,thumbnailLink,imageMediaMetadata(width,height,cameraMake,cameraModel,time),createdTime,parents)",
-    pageSize: String(options?.pageSize ?? 100),
-    orderBy: "createdTime desc",
-    includeItemsFromAllDrives: "true",
-    supportsAllDrives: "true",
-  });
+  const rawFiles: any[] = [];
+  let pageToken: string | undefined;
+  const maxPages = options?.maxPages ?? 12;
 
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  for (let page = 0; page < maxPages; page++) {
+    const params = new URLSearchParams({
+      q: clauses.join(" and "),
+      fields:
+        "nextPageToken, files(id,name,mimeType,size,thumbnailLink,imageMediaMetadata(width,height,cameraMake,cameraModel,time),createdTime,parents)",
+      pageSize: String(options?.pageSize ?? 100),
+      orderBy: "createdTime desc",
+      includeItemsFromAllDrives: "true",
+      supportsAllDrives: "true",
+    });
+    if (pageToken) params.set("pageToken", pageToken);
 
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody?.error?.message || `Failed to load Google Drive photos (${res.status})`);
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.error?.message || `Failed to load Google Drive photos (${res.status})`);
+    }
+
+    const data = await res.json();
+    if (Array.isArray(data.files)) {
+      rawFiles.push(...data.files);
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
   }
-
-  const data = await res.json();
-  const rawFiles = (data.files ?? []) as any[];
 
   const mapped: DrivePhoto[] = rawFiles.map((file) => {
     const width = Number(file.imageMediaMetadata?.width ?? 0);

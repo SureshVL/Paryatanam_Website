@@ -453,7 +453,7 @@
 .pb-marquee-track {
   display: flex;
   width: max-content;
-  animation: pb-marquee 68s linear infinite;
+  animation: pb-marquee 160s linear infinite;
   will-change: transform;
 }
 

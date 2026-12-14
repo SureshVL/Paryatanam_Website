@@ -1,63 +1,23 @@
-import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { supabase } from "./supabase.js";
 import {
+  addReview,
   getAdminCollection,
   getBlogBySlug,
   getBlogs,
   getDestinationBySlug,
   getDestinations,
+  getGalleries,
   getPackageBySlug,
   getPackages,
+  getReviews,
 } from "./repositories.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(__dirname, "data");
-const UPLOADS_DIR = path.join(__dirname, "uploads", "site-photos");
-const MEDIA_STATE_FILE = path.join(DATA_DIR, "site-media.json");
-
-function ensureMediaDirs() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-}
-
-function readSiteMediaState() {
-  ensureMediaDirs();
-  try {
-    if (!fs.existsSync(MEDIA_STATE_FILE)) {
-      return { uploadedPhotos: [], slotAssignments: {} };
-    }
-    const raw = fs.readFileSync(MEDIA_STATE_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    return {
-      uploadedPhotos: Array.isArray(parsed.uploadedPhotos) ? parsed.uploadedPhotos : [],
-      slotAssignments:
-        parsed.slotAssignments && typeof parsed.slotAssignments === "object"
-          ? parsed.slotAssignments
-          : {},
-    };
-  } catch {
-    return { uploadedPhotos: [], slotAssignments: {} };
-  }
-}
-
-function writeSiteMediaState(state) {
-  ensureMediaDirs();
-  fs.writeFileSync(MEDIA_STATE_FILE, JSON.stringify(state, null, 2), "utf8");
-}
-
-function sanitizeExtension(filename, mimeType) {
-  const extFromName = path.extname(filename || "").toLowerCase().replace(/[^a-z0-9.]/g, "");
-  if ([".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"].includes(extFromName)) {
-    return extFromName;
-  }
-  if (mimeType === "image/png") return ".png";
-  if (mimeType === "image/webp") return ".webp";
-  if (mimeType === "image/gif") return ".gif";
-  return ".jpg";
-}
+import {
+  deleteSiteMediaUpload,
+  ensureMediaDirs,
+  readSiteMediaState,
+  saveUploadedSitePhoto,
+  updateSiteMediaSlots,
+} from "./siteMedia.js";
 
 const demoSessions = new Map();
 
@@ -188,6 +148,12 @@ function issueDemoSession(email) {
 }
 
 export function registerApiRoutes(app) {
+  // Reconcile disk uploads with site-media.json immediately on server startup
+  const initialMedia = readSiteMediaState();
+  console.log(
+    `[AI Studio] Media library ready: ${initialMedia.uploadedPhotos.length} unique photo(s) indexed.`
+  );
+
   app.post("/api/auth/login", async (req, res) => {
     try {
       const { email, password } = req.body ?? {};
@@ -341,6 +307,35 @@ export function registerApiRoutes(app) {
     }
   });
 
+  app.get("/api/galleries", async (_req, res) => {
+    try {
+      res.json(await getGalleries());
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.get("/api/reviews", async (_req, res) => {
+    try {
+      res.json(await getReviews());
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.post("/api/reviews", (req, res) => {
+    try {
+      const { author, city, target, rating, excerpt, photos } = req.body ?? {};
+      if (!excerpt || !String(excerpt).trim()) {
+        return res.status(400).json({ message: "Review text is required" });
+      }
+      const created = addReview({ author, city, target, rating, excerpt, photos });
+      res.status(201).json(created);
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
   app.get("/api/admin/:collection", requireAdmin, async (req, res) => {
     try {
       const collection = await getAdminCollection(req.params.collection);
@@ -371,70 +366,23 @@ export function registerApiRoutes(app) {
         return res.status(400).json({ message: "Image dataUrl is required" });
       }
 
-      const state = readSiteMediaState();
-      if (driveFileId) {
-        const existing = state.uploadedPhotos.find((p) => p.driveFileId === driveFileId);
-        if (existing) {
-          return res.json(existing);
-        }
-      }
-
       const base64Part = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
       const buffer = Buffer.from(base64Part, "base64");
       if (!buffer.length) {
         return res.status(400).json({ message: "Empty image payload" });
       }
 
-      const id = crypto.randomUUID();
-      const ext = sanitizeExtension(filename, mimeType);
-      const diskFilename = `${id}${ext}`;
-      ensureMediaDirs();
-      fs.writeFileSync(path.join(UPLOADS_DIR, diskFilename), buffer);
-
-      const numWidth = Number(width) || 0;
-      const numHeight = Number(height) || 0;
-      const pixels = numWidth * numHeight;
-      const megapixels = pixels > 0 ? Number((pixels / 1_000_000).toFixed(1)) : 0;
-      const maxDim = Math.max(numWidth, numHeight);
-      const minDim = Math.min(numWidth, numHeight);
-      const resolutionTier =
-        maxDim >= 3200 || minDim >= 2000
-          ? "4K+"
-          : maxDim >= 1800 || minDim >= 1000
-          ? "Full HD"
-          : maxDim >= 1200 || minDim >= 720
-          ? "HD"
-          : "Standard";
-
-      const ratio = numWidth && numHeight ? numWidth / numHeight : 1.33;
-      const orientation =
-        ratio > 1.12 ? "landscape" : ratio < 0.88 ? "portrait" : "square";
-
-      const photoRecord = {
-        id,
-        driveFileId: driveFileId || undefined,
-        name: String(filename).slice(0, 180),
-        mimeType: String(mimeType),
-        sizeBytes: buffer.length,
-        width: numWidth,
-        height: numHeight,
-        megapixels,
-        resolutionTier,
-        orientation,
-        url: `/uploads/site-photos/${diskFilename}`,
+      const { photo, deduplicated } = saveUploadedSitePhoto({
+        filename,
+        mimeType,
+        buffer,
+        width,
+        height,
+        driveFileId,
         source,
-        createdTime: new Date().toISOString(),
-      };
-
-      state.uploadedPhotos.unshift(photoRecord);
-      state.uploadedPhotos.sort((a, b) => {
-        const pixDiff = b.width * b.height - a.width * a.height;
-        if (pixDiff !== 0) return pixDiff;
-        return b.sizeBytes - a.sizeBytes;
       });
 
-      writeSiteMediaState(state);
-      res.status(201).json(photoRecord);
+      res.status(deduplicated ? 200 : 201).json(photo);
     } catch (error) {
       handleError(res, error);
     }
@@ -446,10 +394,8 @@ export function registerApiRoutes(app) {
       if (!slotAssignments || typeof slotAssignments !== "object" || Array.isArray(slotAssignments)) {
         return res.status(400).json({ message: "slotAssignments object is required" });
       }
-      const state = readSiteMediaState();
-      state.slotAssignments = slotAssignments;
-      writeSiteMediaState(state);
-      res.json({ slotAssignments: state.slotAssignments });
+      const updated = updateSiteMediaSlots(slotAssignments);
+      res.json({ slotAssignments: updated });
     } catch (error) {
       handleError(res, error);
     }
@@ -457,23 +403,7 @@ export function registerApiRoutes(app) {
 
   app.delete("/api/site-media/uploads/:id", (req, res) => {
     try {
-      const targetId = req.params.id;
-      const state = readSiteMediaState();
-      const target = state.uploadedPhotos.find((p) => p.id === targetId);
-      if (target?.url) {
-        const filename = path.basename(target.url);
-        const filePath = path.join(UPLOADS_DIR, filename);
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
-        }
-      }
-      state.uploadedPhotos = state.uploadedPhotos.filter((p) => p.id !== targetId);
-      for (const [slotKey, assigned] of Object.entries(state.slotAssignments)) {
-        if (assigned?.uploadId === targetId) {
-          delete state.slotAssignments[slotKey];
-        }
-      }
-      writeSiteMediaState(state);
+      const state = deleteSiteMediaUpload(req.params.id);
       res.json(state);
     } catch (error) {
       handleError(res, error);
@@ -565,7 +495,7 @@ export function registerApiRoutes(app) {
       const state = readSiteMediaState();
       const sortedCandidates = Array.from(candidates.values())
         .sort((a, b) => b.width * b.height - a.width * a.height)
-        .slice(0, 24);
+        .slice(0, 200);
 
       const imported = [];
       ensureMediaDirs();
@@ -591,48 +521,17 @@ export function registerApiRoutes(app) {
         const buffer = Buffer.from(arrayBuf);
         if (buffer.length < 5000) continue;
 
-        const id = crypto.randomUUID();
-        const ext = sanitizeExtension("photo", contentType);
-        const diskFilename = `${id}${ext}`;
-        fs.writeFileSync(path.join(UPLOADS_DIR, diskFilename), buffer);
-
-        const numWidth = item.width || 1920;
-        const numHeight = item.height || 1080;
-        const pixels = numWidth * numHeight;
-        const megapixels = pixels > 0 ? Number((pixels / 1_000_000).toFixed(1)) : 0;
-        const maxDim = Math.max(numWidth, numHeight);
-        const minDim = Math.min(numWidth, numHeight);
-        const resolutionTier =
-          maxDim >= 3200 || minDim >= 2000
-            ? "4K+"
-            : maxDim >= 1800 || minDim >= 1000
-            ? "Full HD"
-            : maxDim >= 1200 || minDim >= 720
-            ? "HD"
-            : "Standard";
-
-        const ratio = numWidth && numHeight ? numWidth / numHeight : 1.33;
-        const orientation =
-          ratio > 1.12 ? "landscape" : ratio < 0.88 ? "portrait" : "square";
-
-        const record = {
-          id,
-          googlePhotosUrl: item.baseUrl,
-          name: `Google-Photo-${i + 1}${ext}`,
+        const { photo } = saveUploadedSitePhoto({
+          filename: `Google-Photo-${i + 1}.jpg`,
           mimeType: contentType,
-          sizeBytes: buffer.length,
-          width: numWidth,
-          height: numHeight,
-          megapixels,
-          resolutionTier,
-          orientation,
-          url: `/uploads/site-photos/${diskFilename}`,
+          buffer,
+          width: item.width || 1920,
+          height: item.height || 1080,
+          googlePhotosUrl: item.baseUrl,
           source: "google-photos",
-          createdTime: new Date().toISOString(),
-        };
+        });
 
-        state.uploadedPhotos.unshift(record);
-        imported.push(record);
+        imported.push(photo);
       }
 
       if (imported.length === 0) {
@@ -641,13 +540,6 @@ export function registerApiRoutes(app) {
             "Found photo entries in the album, but could not download the image files. Try downloading them from Google Photos and dropping them in the uploader.",
         });
       }
-
-      state.uploadedPhotos.sort((a, b) => {
-        const pixDiff = b.width * b.height - a.width * a.height;
-        if (pixDiff !== 0) return pixDiff;
-        return b.sizeBytes - a.sizeBytes;
-      });
-      writeSiteMediaState(state);
 
       res.status(201).json({ imported });
     } catch (error) {

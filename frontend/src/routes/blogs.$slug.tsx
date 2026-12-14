@@ -1,153 +1,227 @@
+import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Bookmark, ChevronRight, Clock, Facebook, Heart, Linkedin, Twitter } from "lucide-react";
+import { ArrowLeft, ChevronRight, Clock, Heart, MapPin } from "lucide-react";
 import { PageShell } from "@/components/site/PageShell";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import heroTaj from "@/assets/hero-taj.jpg";
-import destKerala from "@/assets/dest-kerala.jpg";
-import destVaranasi from "@/assets/dest-varanasi.jpg";
-import { getBlog } from "@/lib/api";
+import { getBlog, getBlogs, getGalleries } from "@/lib/api";
 
 export const Route = { component: BlogDetails };
 
-const TOC = [
-  { id: "prologue", label: "Prologue" },
-  { id: "morning", label: "The morning walk" },
-  { id: "light", label: "Chasing the light" },
-  { id: "notes", label: "Field notes" },
-  { id: "return", label: "Coming home" },
-];
-
 function BlogDetails() {
   const { slug = "" } = useParams();
+  const [liked, setLiked] = useState(false);
+
   const { data: blog, isLoading, isError } = useQuery({
     queryKey: ["blog", slug],
     queryFn: () => getBlog(slug),
     enabled: Boolean(slug),
   });
 
+  const { data: allBlogs = [] } = useQuery({
+    queryKey: ["blogs"],
+    queryFn: getBlogs,
+  });
+
+  const { data: galleries = [] } = useQuery({
+    queryKey: ["galleries"],
+    queryFn: getGalleries,
+  });
+
+  const coverSrc =
+    blog?.image && (blog.image.startsWith("/") || blog.image.startsWith("http"))
+      ? blog.image
+      : heroTaj;
+
+  const matchingGallery = galleries.find((g) => g.id === blog?.galleryGroup);
+  const relatedBlogs = allBlogs
+    .filter((b) => b.slug !== slug && (b.category === blog?.category || !blog))
+    .slice(0, 3);
+
+  const initials =
+    blog?.initials ||
+    (blog?.author ?? "PT")
+      .split(" ")
+      .map((p) => p[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase();
+
   return (
     <PageShell>
-      <div className="relative aspect-[21/9] w-full overflow-hidden">
-        <img src={heroTaj} alt="" className="h-full w-full object-cover" />
-      </div>
-
-      {isLoading && <p className="mx-auto max-w-7xl px-4 py-4 text-sm text-muted-foreground">Loading story from Supabase...</p>}
-      {isError && <p className="mx-auto max-w-7xl px-4 py-4 text-sm text-destructive">Unable to load story from Supabase.</p>}
-      <article className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
-        <nav className="flex items-center gap-1 text-xs text-muted-foreground">
-          <Link to="/blogs" className="hover:text-primary">Journal</Link>
-          <ChevronRight className="h-3 w-3" /> {blog?.category ?? "Journal"}
+      <article className="mx-auto max-w-4xl px-4 py-10 sm:px-6 lg:px-8">
+        <nav className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Link to="/blogs" className="hover:text-primary inline-flex items-center gap-1">
+            <ArrowLeft className="h-3.5 w-3.5" /> Blogs
+          </Link>
+          <ChevronRight className="h-3 w-3" />
+          <span>{blog?.category ?? "Journal"}</span>
         </nav>
 
-        <div className="mt-4 grid gap-12 lg:grid-cols-[220px_1fr_240px]">
-          {/* TOC */}
-          <aside className="hidden lg:sticky lg:top-24 lg:block lg:self-start">
-            <p className="text-overline text-muted-foreground">On this page</p>
-            <ul className="mt-3 space-y-2 text-sm">
-              {TOC.map((t) => (
-                <li key={t.id}>
-                  <a href={`#${t.id}`} className="text-muted-foreground hover:text-primary">{t.label}</a>
-                </li>
+        {isLoading ? (
+          <p className="mt-8 text-sm text-muted-foreground">Loading story...</p>
+        ) : isError || !blog ? (
+          <div className="mt-8 space-y-4">
+            <p className="text-sm text-destructive">Story not found.</p>
+            <Button asChild variant="outline">
+              <Link to="/blogs">Back to all blogs</Link>
+            </Button>
+          </div>
+        ) : (
+          <div className="mt-6 space-y-8">
+            <header className="space-y-4">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span className="font-medium text-secondary">{blog.category}</span>
+                {blog.location && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <MapPin className="h-3.5 w-3.5" /> {blog.location}
+                    </span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="h-3.5 w-3.5" /> {blog.read} min read
+                </span>
+              </div>
+
+              <h1 className="text-hero text-foreground">{blog.title}</h1>
+
+              {blog.excerpt && (
+                <p className="text-body-lg text-muted-foreground">{blog.excerpt}</p>
+              )}
+            </header>
+
+            <div className="overflow-hidden rounded-xl border border-border bg-black/5">
+              <img
+                src={coverSrc}
+                alt={blog.title}
+                className={
+                  blog.orientation === "portrait"
+                    ? "mx-auto max-h-[540px] w-auto object-contain"
+                    : "aspect-[16/10] w-full object-cover"
+                }
+              />
+            </div>
+
+            <div className="space-y-5 text-base leading-relaxed text-foreground/90">
+              {(blog.paragraphs && blog.paragraphs.length > 0
+                ? blog.paragraphs
+                : [
+                    blog.excerpt || "Captured during our journey across incredible India.",
+                    "Arriving early in the morning brings out quiet light and unhurried moments along the path.",
+                  ]
+              ).map((para, i) => (
+                <p key={i}>{para}</p>
               ))}
-            </ul>
-          </aside>
-
-          {/* Body */}
-          <div>
-            <Badge className="bg-royal-50 text-primary hover:bg-royal-50">{blog?.category ?? "Travel"}</Badge>
-            <h1 className="text-hero mt-4">{blog?.title ?? "Loading story"}</h1>
-            <div className="mt-4 flex items-center gap-4 text-sm text-muted-foreground">
-              <span>By Kabir Menon</span>
-              <span className="flex items-center gap-1"><Clock className="h-4 w-4" /> {blog?.read ?? 0} min read</span>
-              <span>10 July 2026</span>
             </div>
 
-            <div className="prose mt-8 max-w-none text-foreground [&_p]:text-body-lg [&_p]:mt-6 [&_p]:leading-relaxed [&_p]:text-muted-foreground [&_h2]:text-h2 [&_h2]:mt-12">
-              <h2 id="prologue">Prologue</h2>
-              <p>
-                The marble looks different at 5:47 AM. Not white, not pink — something between the two,
-                like the surface remembers every dawn it has stood through. It has stood through many.
-              </p>
-              <p>
-                I have been visiting the Taj Mahal since I was eight. This is my sixteenth trip and,
-                somehow, the first time I let the tripod stay in the bag.
-              </p>
-
-              <h2 id="morning">The morning walk</h2>
-              <img src={destVaranasi} alt="" className="mt-8 aspect-[16/9] w-full rounded-lg object-cover" />
-              <p>
-                Agra wakes gently. A rickshaw driver hums a Kishore Kumar song. The Yamuna is still
-                a suggestion behind the mist. You feel the monument before you see it.
-              </p>
-
-              <h2 id="light">Chasing the light</h2>
-              <p>
-                For twenty minutes the marble is a soft coral, and then — quickly, decisively — it is
-                gold. The trick is not to shoot everything. The trick is to sit.
-              </p>
-
-              <h2 id="notes">Field notes</h2>
-              <img src={destKerala} alt="" className="mt-8 aspect-[16/9] w-full rounded-lg object-cover" />
-              <p>
-                Best entrance at dawn: East gate. Skip Fridays. Carry only what you can hold in one
-                hand — the security line is faster.
-              </p>
-
-              <h2 id="return">Coming home</h2>
-              <p>
-                We came back for petha and chai at a place my grandfather used to bring me. The
-                monument is the frame; the city is the story.
-              </p>
-            </div>
-
-            <Separator className="my-10" />
+            <Separator />
 
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-3">
-                <div className="grid h-11 w-11 place-items-center rounded-full bg-gradient-royal font-display text-primary-foreground">KM</div>
+                <div className="grid h-10 w-10 place-items-center rounded-full bg-gradient-royal font-display text-xs font-semibold text-primary-foreground">
+                  {initials}
+                </div>
                 <div>
-                  <p className="font-semibold">Kabir Menon</p>
-                  <p className="text-xs text-muted-foreground">Editor · Photography</p>
+                  <p className="text-sm font-semibold text-foreground">
+                    {blog.author ?? "Paryatanam Traveller"}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {blog.location ?? "India"} · {blog.updated ?? "Recent trip"}
+                  </p>
                 </div>
               </div>
-              <div className="flex gap-2">
-                <Button variant="outline" size="icon" aria-label="Like"><Heart /></Button>
-                <Button variant="outline" size="icon" aria-label="Save"><Bookmark /></Button>
-                <Button variant="outline" size="icon" aria-label="Share on Twitter"><Twitter /></Button>
-                <Button variant="outline" size="icon" aria-label="Share on Facebook"><Facebook /></Button>
-                <Button variant="outline" size="icon" aria-label="Share on LinkedIn"><Linkedin /></Button>
+
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant={liked ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => setLiked((v) => !v)}
+                >
+                  <Heart className={`h-4 w-4 ${liked ? "fill-current" : ""}`} />
+                  {liked ? "Saved" : "Like story"}
+                </Button>
+                <Button asChild variant="outline" size="sm">
+                  <Link to="/gallery">Open Photo Gallery</Link>
+                </Button>
               </div>
             </div>
 
-            <h3 className="text-h2 mt-14">Related stories</h3>
-            <div className="mt-6 grid gap-6 sm:grid-cols-2">
-              {[destKerala, destVaranasi].map((img, i) => (
-                <Link key={i} to="/blogs" className="surface-card hover-lift block overflow-hidden">
-                  <img src={img} alt="" className="aspect-[16/9] w-full object-cover" />
-                  <div className="p-5">
-                    <h4 className="text-h4">A slow week in the backwaters</h4>
-                    <p className="mt-2 text-xs text-muted-foreground">6 min read</p>
-                  </div>
-                </Link>
-              ))}
-            </div>
+            {matchingGallery && matchingGallery.photos.length > 1 && (
+              <section className="pt-4 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-h3 text-foreground">More photos from {matchingGallery.title}</h2>
+                  <Link to="/gallery" className="text-xs font-medium text-primary hover:underline">
+                    View full gallery →
+                  </Link>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  {matchingGallery.photos
+                    .filter((p) => p.blogSlug !== blog.slug)
+                    .slice(0, 3)
+                    .map((p) => (
+                      <Link
+                        key={p.id}
+                        to={`/blogs/${p.blogSlug}`}
+                        className="surface-card hover-lift group overflow-hidden"
+                      >
+                        <div className="aspect-[4/3] overflow-hidden bg-muted">
+                          <img
+                            src={p.url}
+                            alt={p.title}
+                            loading="lazy"
+                            className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
+                              p.orientation === "portrait" ? "object-top" : "object-center"
+                            }`}
+                          />
+                        </div>
+                        <p className="truncate px-3 py-2 text-xs font-medium text-foreground">
+                          {p.title}
+                        </p>
+                      </Link>
+                    ))}
+                </div>
+              </section>
+            )}
+
+            {relatedBlogs.length > 0 && (
+              <section className="pt-4 space-y-4">
+                <h2 className="text-h3 text-foreground">Related stories</h2>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  {relatedBlogs.map((rb) => (
+                    <Link
+                      key={rb.slug}
+                      to={`/blogs/${rb.slug}`}
+                      className="surface-card hover-lift group block overflow-hidden"
+                    >
+                      <div className="aspect-[4/3] overflow-hidden bg-muted">
+                        <img
+                          src={rb.image}
+                          alt={rb.title}
+                          loading="lazy"
+                          className={`h-full w-full object-cover ${
+                            rb.orientation === "portrait" ? "object-top" : "object-center"
+                          }`}
+                        />
+                      </div>
+                      <div className="p-3.5">
+                        <h3 className="text-sm font-semibold text-foreground line-clamp-2">
+                          {rb.title}
+                        </h3>
+                        <p className="mt-1 text-xs text-muted-foreground">{rb.read} min read</p>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              </section>
+            )}
           </div>
-
-          {/* Meta */}
-          <aside className="hidden lg:sticky lg:top-24 lg:block lg:self-start">
-            <div className="surface-card p-5">
-              <p className="text-overline text-muted-foreground">Share</p>
-              <div className="mt-3 flex gap-2">
-                <Button variant="outline" size="icon" aria-label="Twitter"><Twitter /></Button>
-                <Button variant="outline" size="icon" aria-label="Facebook"><Facebook /></Button>
-                <Button variant="outline" size="icon" aria-label="LinkedIn"><Linkedin /></Button>
-              </div>
-            </div>
-          </aside>
-        </div>
+        )}
       </article>
     </PageShell>
   );

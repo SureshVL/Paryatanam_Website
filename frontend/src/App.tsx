@@ -53,6 +53,7 @@ import { Route as FestivalsRoute } from "./routes/festivals";
 import { Route as FestivalDetailsRoute } from "./routes/festivals.$slug";
 import { Route as FoodRoute } from "./routes/food";
 import { Route as FoodDetailsRoute } from "./routes/food.$slug";
+import { Route as GalleryRoute } from "./routes/gallery";
 import { Route as GovernmentRoute } from "./routes/government";
 import { Route as GovernmentDetailsRoute } from "./routes/government.$slug";
 import { Route as HeritageRoute } from "./routes/heritage";
@@ -132,6 +133,7 @@ const Festivals = FestivalsRoute.component;
 const FestivalDetails = FestivalDetailsRoute.component;
 const Food = FoodRoute.component;
 const FoodDetails = FoodDetailsRoute.component;
+const Gallery = GalleryRoute.component;
 const Government = GovernmentRoute.component;
 const GovernmentDetails = GovernmentDetailsRoute.component;
 const Heritage = HeritageRoute.component;
@@ -223,6 +225,7 @@ export default function App() {
       <RouterRoute path="/festivals/:slug" element={<FestivalDetails />} />
       <RouterRoute path="/food" element={<Food />} />
       <RouterRoute path="/food/:slug" element={<FoodDetails />} />
+      <RouterRoute path="/gallery" element={<Gallery />} />
       <RouterRoute path="/government" element={<Government />} />
       <RouterRoute path="/government/:slug" element={<GovernmentDetails />} />
       <RouterRoute path="/heritage" element={<Heritage />} />

@@ -51,13 +51,57 @@ export type DestinationRecord = {
 };
 
 export type BlogRecord = {
+  id?: number;
   slug: string;
   title: string;
   category: string;
+  galleryGroup?: string;
+  location?: string;
   read: number;
   image: string;
+  orientation?: "landscape" | "portrait" | "square";
   featured?: boolean;
   trending?: boolean;
+  author?: string;
+  initials?: string;
+  updated?: string;
+  excerpt?: string;
+  paragraphs?: string[];
+};
+
+export type GalleryPhotoItem = {
+  id: string;
+  title: string;
+  url: string;
+  orientation: "landscape" | "portrait" | "square";
+  blogSlug: string;
+};
+
+export type GalleryCollection = {
+  id: string;
+  title: string;
+  location: string;
+  summary: string;
+  photos: GalleryPhotoItem[];
+};
+
+export type ReviewPhoto = {
+  url: string;
+  title: string;
+  orientation?: "landscape" | "portrait" | "square";
+};
+
+export type ReviewRecord = {
+  id: number;
+  author: string;
+  city?: string;
+  initials: string;
+  target: string;
+  rating: number;
+  excerpt: string;
+  date: string;
+  status: string;
+  photos?: ReviewPhoto[];
 };
 
 export const getPackages = () => getJson<PackageRecord[]>("/api/packages");
@@ -67,5 +111,25 @@ export const getDestination = (slug: string) =>
   getJson<DestinationRecord>(`/api/destinations/${slug}`);
 export const getBlogs = () => getJson<BlogRecord[]>("/api/blogs");
 export const getBlog = (slug: string) => getJson<BlogRecord>(`/api/blogs/${slug}`);
+export const getGalleries = () => getJson<GalleryCollection[]>("/api/galleries");
+export const getReviews = () => getJson<ReviewRecord[]>("/api/reviews");
+export async function createReview(payload: {
+  author: string;
+  city?: string;
+  target: string;
+  rating: number;
+  excerpt: string;
+  photos?: ReviewPhoto[];
+}) {
+  const response = await fetch("/api/reviews", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`Review submit failed: ${response.status}`);
+  }
+  return response.json() as Promise<ReviewRecord>;
+}
 export const getAdminCollection = <T>(collection: string) =>
   getJson<T[]>(`/api/admin/${collection}`, authHeaders());

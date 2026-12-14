@@ -1,5 +1,7 @@
 import { supabase } from "./supabase.js";
 import { mockData } from "./mockData.js";
+import { buildDynamicBlogs, buildDynamicGalleries } from "./photoStories.js";
+import { readSiteMediaState } from "./siteMedia.js";
 
 const adminTables = new Set([
   "analytics",
@@ -207,19 +209,61 @@ export async function getDestinationBySlug(slug) {
 }
 
 export async function getBlogs() {
-  return (await selectMany("blogs")).map(normalizeBlog);
+  const { uploadedPhotos } = readSiteMediaState();
+  return buildDynamicBlogs(uploadedPhotos).map(normalizeBlog);
 }
 
 export async function getBlogBySlug(slug) {
+  const { uploadedPhotos } = readSiteMediaState();
+  const dynamicMatch = buildDynamicBlogs(uploadedPhotos).find((b) => b.slug === slug);
+  if (dynamicMatch) return normalizeBlog(dynamicMatch);
   const row = await selectBySlug("blogs", slug);
   return row ? normalizeBlog(row) : null;
 }
 
+export async function getGalleries() {
+  const { uploadedPhotos } = readSiteMediaState();
+  return buildDynamicGalleries(uploadedPhotos);
+}
+
+export async function getReviews() {
+  return selectMany("reviews");
+}
+
+export function addReview(review) {
+  const created = {
+    id: (mockData.reviews?.length ?? 0) + 1,
+    author: String(review.author || "Traveller").slice(0, 80),
+    city: String(review.city || "India").slice(0, 60),
+    initials: String(review.author || "TR")
+      .split(" ")
+      .map((p) => p[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase(),
+    target: String(review.target || "India Trip").slice(0, 100),
+    rating: Math.min(5, Math.max(1, Number(review.rating) || 5)),
+    excerpt: String(review.excerpt || "").slice(0, 280),
+    date: "Just now",
+    status: "Approved",
+    photos: Array.isArray(review.photos) ? review.photos.slice(0, 3) : [],
+  };
+  mockData.reviews.unshift(created);
+  return created;
+}
+
 export async function getAdminCollection(collection) {
   if (!adminTables.has(collection)) return null;
+  if (collection === "blogs") {
+    const { uploadedPhotos } = readSiteMediaState();
+    return buildDynamicBlogs(uploadedPhotos).map(normalizeAdminBlog);
+  }
+  if (collection === "gallery") {
+    const { uploadedPhotos } = readSiteMediaState();
+    return buildDynamicGalleries(uploadedPhotos);
+  }
   const rows = await selectMany(collection);
   if (collection === "packages") return rows.map(normalizeAdminPackage);
   if (collection === "destinations") return rows.map(normalizeAdminDestination);
-  if (collection === "blogs") return rows.map(normalizeAdminBlog);
   return rows;
 }
