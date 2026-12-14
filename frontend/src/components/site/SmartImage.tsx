@@ -30,10 +30,15 @@ export function SmartImage({
     : undefined;
 
   const [driveUrl, setDriveUrl] = useState<string | null>(null);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFailedSrc(null);
+  }, [resolvedPublicUrl, driveUrl]);
 
   useEffect(() => {
     let active = true;
-    if (resolvedPublicUrl || !targetFileId || !accessToken) {
+    if ((resolvedPublicUrl && failedSrc !== resolvedPublicUrl) || !targetFileId || !accessToken) {
       setDriveUrl(null);
       return;
     }
@@ -52,6 +57,7 @@ export function SmartImage({
     };
   }, [
     resolvedPublicUrl,
+    failedSrc,
     targetFileId,
     accessToken,
     matchingPhoto?.mimeType,
@@ -59,11 +65,22 @@ export function SmartImage({
     thumbnailLink,
   ]);
 
+  const activePrimary =
+    resolvedPublicUrl && resolvedPublicUrl !== failedSrc ? resolvedPublicUrl : null;
+  const activeDrive = driveUrl && driveUrl !== failedSrc ? driveUrl : null;
+  const srcToRender = activePrimary || activeDrive || fallbackSrc;
+
   return (
     <img
-      src={resolvedPublicUrl || driveUrl || fallbackSrc}
+      src={srcToRender}
       alt={alt}
       className={className}
+      onError={(e) => {
+        if (srcToRender !== fallbackSrc) {
+          setFailedSrc(srcToRender);
+        }
+        rest.onError?.(e);
+      }}
       {...rest}
     />
   );

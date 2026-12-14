@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { supabase } from "./supabase.js";
 import {
   addReview,
@@ -12,12 +14,22 @@ import {
   getReviews,
 } from "./repositories.js";
 import {
+  UPLOADS_DIR,
   deleteSiteMediaUpload,
+  detectImageSignature,
   ensureMediaDirs,
+  getActiveSiteMediaState,
   readSiteMediaState,
   saveUploadedSitePhoto,
   updateSiteMediaSlots,
 } from "./siteMedia.js";
+import {
+  checkVpsHealth,
+  deleteUploadFromVps,
+  isVpsConfigured,
+  pushSlotsToVps,
+  pushUploadToVps,
+} from "./vpsMedia.js";
 
 const demoSessions = new Map();
 
@@ -346,11 +358,23 @@ export function registerApiRoutes(app) {
     }
   });
 
-  app.get("/api/site-media", (_req, res) => {
-    res.json(readSiteMediaState());
+  app.get("/api/site-media", async (_req, res) => {
+    try {
+      res.json(await getActiveSiteMediaState());
+    } catch (error) {
+      handleError(res, error);
+    }
   });
 
-  app.post("/api/site-media/upload", (req, res) => {
+  app.get("/api/site-media/vps-status", async (_req, res) => {
+    try {
+      res.json(await checkVpsHealth());
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.post("/api/site-media/upload", async (req, res) => {
     try {
       const {
         filename = "photo.jpg",
@@ -372,9 +396,35 @@ export function registerApiRoutes(app) {
         return res.status(400).json({ message: "Empty image payload" });
       }
 
+      const detectedMime = detectImageSignature(buffer);
+      if (!detectedMime) {
+        return res.status(400).json({
+          message: "Unsupported or invalid image data. Only JPG, PNG, WebP, GIF, and AVIF images are allowed.",
+        });
+      }
+
+      if (isVpsConfigured()) {
+        try {
+          const { photo, deduplicated } = await pushUploadToVps({
+            filename,
+            mimeType: detectedMime || mimeType,
+            dataUrl,
+            width,
+            height,
+            driveFileId,
+            source,
+          });
+          return res.status(deduplicated ? 200 : 201).json(photo);
+        } catch (vpsErr) {
+          return res.status(502).json({
+            message: vpsErr?.message || "Failed to push uploaded photo to VPS media storage.",
+          });
+        }
+      }
+
       const { photo, deduplicated } = saveUploadedSitePhoto({
         filename,
-        mimeType,
+        mimeType: detectedMime || mimeType,
         buffer,
         width,
         height,
@@ -388,12 +438,24 @@ export function registerApiRoutes(app) {
     }
   });
 
-  app.put("/api/site-media/slots", (req, res) => {
+  app.put("/api/site-media/slots", async (req, res) => {
     try {
       const { slotAssignments } = req.body ?? {};
       if (!slotAssignments || typeof slotAssignments !== "object" || Array.isArray(slotAssignments)) {
         return res.status(400).json({ message: "slotAssignments object is required" });
       }
+
+      if (isVpsConfigured()) {
+        try {
+          const updated = await pushSlotsToVps(slotAssignments);
+          return res.json({ slotAssignments: updated });
+        } catch (vpsErr) {
+          return res.status(502).json({
+            message: vpsErr?.message || "Failed to save website slot mappings on VPS.",
+          });
+        }
+      }
+
       const updated = updateSiteMediaSlots(slotAssignments);
       res.json({ slotAssignments: updated });
     } catch (error) {
@@ -401,12 +463,97 @@ export function registerApiRoutes(app) {
     }
   });
 
-  app.delete("/api/site-media/uploads/:id", (req, res) => {
+  app.delete("/api/site-media/uploads/:id", async (req, res) => {
     try {
+      if (isVpsConfigured()) {
+        try {
+          const state = await deleteUploadFromVps(req.params.id);
+          return res.json({
+            ...state,
+            storageMode: "vps-connected",
+          });
+        } catch (vpsErr) {
+          return res.status(502).json({
+            message: vpsErr?.message || "Failed to delete photo from VPS storage.",
+          });
+        }
+      }
       const state = deleteSiteMediaUpload(req.params.id);
       res.json(state);
     } catch (error) {
       handleError(res, error);
+    }
+  });
+
+  app.post("/api/site-media/sync-vps", async (_req, res) => {
+    try {
+      if (!isVpsConfigured()) {
+        return res.status(400).json({
+          message: "Configure VPS_MEDIA_URL and VPS_MEDIA_TOKEN in AI Studio Secrets first.",
+        });
+      }
+
+      const localState = readSiteMediaState();
+      const localUrlToVpsUrl = new Map();
+      let synced = 0;
+
+      for (const localPhoto of localState.uploadedPhotos) {
+        if (!localPhoto?.url?.startsWith("/uploads/site-photos/")) continue;
+        const fname = path.basename(localPhoto.url);
+        const fullPath = path.resolve(UPLOADS_DIR, fname);
+        if (!fullPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(fullPath)) continue;
+
+        const buffer = fs.readFileSync(fullPath);
+        const mime = detectImageSignature(buffer) || localPhoto.mimeType || "image/jpeg";
+        const dataUrl = `data:${mime};base64,${buffer.toString("base64")}`;
+
+        const { photo: vpsPhoto } = await pushUploadToVps({
+          filename: localPhoto.name || fname,
+          mimeType: mime,
+          dataUrl,
+          width: localPhoto.width || 0,
+          height: localPhoto.height || 0,
+          driveFileId: localPhoto.driveFileId,
+          googlePhotosUrl: localPhoto.googlePhotosUrl,
+          source: localPhoto.source || "upload",
+        });
+
+        if (vpsPhoto?.url) {
+          localUrlToVpsUrl.set(localPhoto.url, vpsPhoto.url);
+          synced++;
+        }
+      }
+
+      const vpsState = await getActiveSiteMediaState({ bypassCache: true });
+      const mergedSlots = { ...(vpsState.slotAssignments || {}) };
+      let slotsChanged = false;
+      for (const [key, assigned] of Object.entries(localState.slotAssignments || {})) {
+        if (!assigned) continue;
+        if (!mergedSlots[key]) {
+          const upgradedUrl = assigned.publicUrl
+            ? localUrlToVpsUrl.get(assigned.publicUrl) || assigned.publicUrl
+            : undefined;
+          if (upgradedUrl && !upgradedUrl.startsWith("/uploads/site-photos/")) {
+            mergedSlots[key] = { ...assigned, publicUrl: upgradedUrl };
+            slotsChanged = true;
+          }
+        }
+      }
+
+      if (slotsChanged) {
+        await pushSlotsToVps(mergedSlots);
+      }
+
+      const finalState = await getActiveSiteMediaState({ bypassCache: true });
+      res.json({
+        synced,
+        total: finalState.uploadedPhotos.length,
+        state: finalState,
+      });
+    } catch (error) {
+      res.status(502).json({
+        message: error?.message || "Failed to sync local photos to VPS.",
+      });
     }
   });
 
@@ -492,13 +639,15 @@ export function registerApiRoutes(app) {
         });
       }
 
-      const state = readSiteMediaState();
+      const state = await getActiveSiteMediaState({ bypassCache: true });
       const sortedCandidates = Array.from(candidates.values())
         .sort((a, b) => b.width * b.height - a.width * a.height)
         .slice(0, 200);
 
       const imported = [];
-      ensureMediaDirs();
+      if (!isVpsConfigured()) {
+        ensureMediaDirs();
+      }
 
       for (let i = 0; i < sortedCandidates.length; i++) {
         const item = sortedCandidates[i];
@@ -521,17 +670,31 @@ export function registerApiRoutes(app) {
         const buffer = Buffer.from(arrayBuf);
         if (buffer.length < 5000) continue;
 
-        const { photo } = saveUploadedSitePhoto({
-          filename: `Google-Photo-${i + 1}.jpg`,
-          mimeType: contentType,
-          buffer,
-          width: item.width || 1920,
-          height: item.height || 1080,
-          googlePhotosUrl: item.baseUrl,
-          source: "google-photos",
-        });
-
-        imported.push(photo);
+        const detectedMime = detectImageSignature(buffer) || contentType;
+        if (isVpsConfigured()) {
+          const dataUrl = `data:${detectedMime};base64,${buffer.toString("base64")}`;
+          const { photo } = await pushUploadToVps({
+            filename: `Google-Photo-${i + 1}.jpg`,
+            mimeType: detectedMime,
+            dataUrl,
+            width: item.width || 1920,
+            height: item.height || 1080,
+            googlePhotosUrl: item.baseUrl,
+            source: "google-photos",
+          });
+          imported.push(photo);
+        } else {
+          const { photo } = saveUploadedSitePhoto({
+            filename: `Google-Photo-${i + 1}.jpg`,
+            mimeType: detectedMime,
+            buffer,
+            width: item.width || 1920,
+            height: item.height || 1080,
+            googlePhotosUrl: item.baseUrl,
+            source: "google-photos",
+          });
+          imported.push(photo);
+        }
       }
 
       if (imported.length === 0) {

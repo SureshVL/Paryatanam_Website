@@ -22,6 +22,7 @@ import {
   Upload,
   Link2,
   AlertCircle,
+  Server,
 } from "lucide-react";
 import destKerala from "@/assets/dest-kerala.jpg";
 import destLadakh from "@/assets/dest-ladakh.jpg";
@@ -74,6 +75,9 @@ function GalleryPage() {
     isUploading,
     isSyncingWebsite,
     driveError,
+    storageMode,
+    vpsHost,
+    isSyncingVps,
     preferredAccountEmail,
     photos,
     folders: driveFolders,
@@ -81,6 +85,7 @@ function GalleryPage() {
     setSelectedFolderId,
     connectGoogleDrive,
     refreshPhotos,
+    syncToVps,
     uploadLocalPhotos,
     importGooglePhotosLink,
     assignPhotoToSlot,
@@ -159,6 +164,47 @@ function GalleryPage() {
                 </li>
               ))}
             </ul>
+          </div>
+
+          <div className="rounded-md border border-border bg-muted/40 p-3 space-y-2 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-foreground">
+              <Server
+                className={`h-3.5 w-3.5 ${
+                  storageMode === "vps-connected" ? "text-emerald-600" : "text-muted-foreground"
+                }`}
+              />
+              <span>
+                {storageMode === "vps-connected"
+                  ? `VPS: ${vpsHost || "Connected"}`
+                  : storageMode === "vps-error"
+                  ? "VPS Connection Issue"
+                  : "Local + Browser Backup"}
+              </span>
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              {storageMode === "vps-connected"
+                ? "Uploads push straight to your Hostinger VPS."
+                : "Configure VPS_MEDIA_URL & VPS_MEDIA_TOKEN in Real Photo Studio for permanent VPS hosting."}
+            </p>
+            {storageMode === "vps-connected" ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="w-full h-7 text-[11px]"
+                disabled={isSyncingVps}
+                onClick={async () => {
+                  const res = await syncToVps();
+                  setAssignedNotice(`Synced ${res.synced} photo(s) to ${vpsHost || "VPS"}.`);
+                }}
+              >
+                {isSyncingVps ? "Syncing..." : "Push Backup to VPS"}
+              </Button>
+            ) : (
+              <Button asChild variant="outline" size="sm" className="w-full h-7 text-[11px]">
+                <Link to="/drive-photos">Connect Hostinger VPS →</Link>
+              </Button>
+            )}
           </div>
 
           {sourceTab === "drive" && !needsAuth && driveFolders.length > 0 && (

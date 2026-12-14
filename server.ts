@@ -19,6 +19,9 @@ async function startServer() {
   const uploadsDir = path.resolve(__dirname, "backend/uploads");
   fs.mkdirSync(path.join(uploadsDir, "site-photos"), { recursive: true });
   app.use("/uploads", express.static(uploadsDir));
+  app.use("/uploads", (_req, res) => {
+    res.status(404).end();
+  });
 
   registerApiRoutes(app);
 

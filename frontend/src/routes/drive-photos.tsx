@@ -4,7 +4,10 @@ import {
   AlertCircle,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FolderOpen,
+  HardDrive,
   Image as ImageIcon,
   Layers,
   Link2,
@@ -13,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Server,
   Trash2,
   Upload,
   UserCheck,
@@ -79,8 +83,14 @@ function DrivePhotosPage() {
     isUploading,
     isSyncingWebsite,
     isCachingDrive,
+    isSyncingVps,
     driveSyncProgress,
+    vpsSyncProgress,
     driveError,
+    storageMode,
+    vpsHost,
+    vpsError,
+    backupCount,
     preferredAccountEmail,
     setPreferredAccountEmail,
     photos,
@@ -94,6 +104,8 @@ function DrivePhotosPage() {
     connectGoogleDrive,
     disconnectGoogleDrive,
     refreshPhotos,
+    refreshSiteMedia,
+    syncToVps,
     uploadLocalPhotos,
     importGooglePhotosLink,
     deleteUploadedPhoto,
@@ -108,6 +120,7 @@ function DrivePhotosPage() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [shareLink, setShareLink] = useState("");
   const [isDragging, setIsDragging] = useState(false);
+  const [showVpsGuide, setShowVpsGuide] = useState(false);
   const [lightboxPhoto, setLightboxPhoto] = useState<UnifiedPhoto | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -186,8 +199,24 @@ function DrivePhotosPage() {
           <div className="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
             <div className="space-y-3 max-w-2xl">
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                <span
+                  className={`font-medium ${
+                    storageMode === "vps-connected"
+                      ? "text-emerald-700"
+                      : storageMode === "vps-error"
+                      ? "text-amber-700"
+                      : "text-foreground"
+                  }`}
+                >
+                  {storageMode === "vps-connected"
+                    ? `VPS Hosted (${vpsHost || "paryatanambharati.com"})`
+                    : storageMode === "vps-error"
+                    ? `VPS Unreachable (${vpsHost || "Fallback Active"})`
+                    : "Local Storage + Browser Backup"}
+                </span>
+                <span aria-hidden="true">·</span>
                 <span className="font-medium text-emerald-700">
-                  {needsAuth ? "Server Archive Ready" : "Google Drive Connected"}
+                  {needsAuth ? "Media Archive Ready" : "Google Drive Connected"}
                 </span>
                 {photos.length > 0 && (
                   <>
@@ -338,6 +367,137 @@ function DrivePhotosPage() {
                 <strong>0 image files</strong> right now (your photos in the screenshot are in{" "}
                 <em>Google Photos</em> rather than <em>Google Drive</em>). Drop your downloaded
                 Google Photos below or save them to Google Drive to feature them right away.
+              </span>
+            </div>
+          )}
+
+          {/* Hostinger VPS Storage Status & Setup Drawer */}
+          <div
+            className={`rounded-xl border px-4 py-3.5 text-xs space-y-3 ${
+              storageMode === "vps-connected"
+                ? "border-emerald-500/30 bg-emerald-50/70 text-emerald-950"
+                : storageMode === "vps-error"
+                ? "border-amber-500/40 bg-amber-50/80 text-amber-950"
+                : "border-border bg-muted/50 text-foreground"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                {storageMode === "vps-connected" ? (
+                  <Server className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <HardDrive className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5">
+                  <p className="font-semibold">
+                    {storageMode === "vps-connected"
+                      ? `Permanent VPS Media Hosting Active (${vpsHost})`
+                      : storageMode === "vps-error"
+                      ? `VPS Connection Issue (${vpsHost})`
+                      : "Hostinger VPS Storage Ready to Connect (paryatanambharati.com)"}
+                  </p>
+                  <p className="text-muted-foreground">
+                    {storageMode === "vps-connected"
+                      ? "Uploads, Google Drive imports, and homepage slots are stored directly on your VPS over HTTPS and persist permanently across restarts."
+                      : storageMode === "vps-error"
+                      ? vpsError || "Could not reach your VPS receiver right now. Using local fallback until connection succeeds."
+                      : "Photos currently save locally + in browser backup. Add your VPS_MEDIA_URL and VPS_MEDIA_TOKEN secrets and run the lightweight receiver on your Hostinger VPS for permanent multi-device hosting."}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {storageMode === "vps-connected" && (backupCount > 0 || photos.length > 0) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isSyncingVps}
+                    onClick={async () => {
+                      setUploadError(null);
+                      try {
+                        const result = await syncToVps();
+                        setStatusMessage(
+                          `Synced ${result.synced} photo(s) to VPS storage (${result.total} total hosted on ${vpsHost || "your VPS"}).`
+                        );
+                      } catch (err: any) {
+                        setUploadError(err?.message || "Failed to push backup photos to VPS.");
+                      }
+                    }}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isSyncingVps ? "animate-spin" : ""}`} />
+                    {isSyncingVps
+                      ? vpsSyncProgress
+                        ? `Pushing ${vpsSyncProgress.synced}/${vpsSyncProgress.total}...`
+                        : "Syncing to VPS..."
+                      : "Push Backup to VPS"}
+                  </Button>
+                )}
+
+                {storageMode === "vps-error" && (
+                  <Button type="button" variant="outline" size="sm" onClick={() => refreshSiteMedia()}>
+                    <RefreshCw className="h-3.5 w-3.5" /> Retry VPS
+                  </Button>
+                )}
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowVpsGuide((v) => !v)}
+                >
+                  {showVpsGuide ? (
+                    <>
+                      Hide VPS Setup <ChevronUp className="h-3.5 w-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      VPS Setup Steps <ChevronDown className="h-3.5 w-3.5" />
+                    </>
+                  )}
+                </Button>
+              </div>
+            </div>
+
+            {showVpsGuide && (
+              <div className="rounded-lg border border-border bg-background p-3.5 space-y-2.5 text-[11px] leading-relaxed text-muted-foreground">
+                <p className="font-semibold text-foreground">
+                  Quick Hostinger VPS Setup (paryatanambharati.com)
+                </p>
+                <ol className="list-decimal pl-4 space-y-1.5">
+                  <li>
+                    On your VPS, create the persistent media folder and run{" "}
+                    <code>vps-media-server/server.mjs</code> with PM2 using your chosen{" "}
+                    <code>VPS_MEDIA_TOKEN</code> secret.
+                  </li>
+                  <li>
+                    Add the <code>/uploads/site-photos/</code> and <code>/media-api/</code> blocks from{" "}
+                    <code>vps-media-server/nginx-media.conf</code> inside{" "}
+                    <code>/etc/nginx/sites-enabled/paryatanam-bharati</code> and run{" "}
+                    <code>sudo nginx -t &amp;&amp; sudo systemctl reload nginx</code>.
+                  </li>
+                  <li>
+                    In AI Studio <strong>Settings → Secrets</strong>, set{" "}
+                    <code>VPS_MEDIA_URL=https://paryatanambharati.com</code> and{" "}
+                    <code>VPS_MEDIA_TOKEN</code> (matching step 1), then refresh.
+                  </li>
+                </ol>
+              </div>
+            )}
+          </div>
+
+          {photos.length === 0 && !isUploading && !isLoadingPhotos && (
+            <div className="flex items-start gap-2.5 rounded-md border border-border bg-muted/60 px-4 py-3 text-xs text-muted-foreground leading-relaxed">
+              <AlertCircle className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+              <span>
+                <strong>
+                  {storageMode === "vps-connected"
+                    ? "No photos in VPS library yet:"
+                    : "No custom uploads on disk right now:"}
+                </strong>{" "}
+                {storageMode === "vps-connected"
+                  ? "Drop your photos below or connect Google Drive once to push them straight to your Hostinger VPS over HTTPS."
+                  : "Default high-res destination photos are shown across the site. Drop your photos below, connect Google Drive, or link your Hostinger VPS above for permanent hosting."}
               </span>
             </div>
           )}

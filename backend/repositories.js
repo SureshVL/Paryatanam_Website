@@ -1,7 +1,7 @@
 import { supabase } from "./supabase.js";
 import { mockData } from "./mockData.js";
-import { buildDynamicBlogs, buildDynamicGalleries } from "./photoStories.js";
-import { readSiteMediaState } from "./siteMedia.js";
+import { buildDynamicBlogs, buildDynamicGalleries, buildDynamicReviews } from "./photoStories.js";
+import { getActiveSiteMediaState } from "./siteMedia.js";
 
 const adminTables = new Set([
   "analytics",
@@ -209,12 +209,12 @@ export async function getDestinationBySlug(slug) {
 }
 
 export async function getBlogs() {
-  const { uploadedPhotos } = readSiteMediaState();
+  const { uploadedPhotos } = await getActiveSiteMediaState();
   return buildDynamicBlogs(uploadedPhotos).map(normalizeBlog);
 }
 
 export async function getBlogBySlug(slug) {
-  const { uploadedPhotos } = readSiteMediaState();
+  const { uploadedPhotos } = await getActiveSiteMediaState();
   const dynamicMatch = buildDynamicBlogs(uploadedPhotos).find((b) => b.slug === slug);
   if (dynamicMatch) return normalizeBlog(dynamicMatch);
   const row = await selectBySlug("blogs", slug);
@@ -222,12 +222,14 @@ export async function getBlogBySlug(slug) {
 }
 
 export async function getGalleries() {
-  const { uploadedPhotos } = readSiteMediaState();
+  const { uploadedPhotos } = await getActiveSiteMediaState();
   return buildDynamicGalleries(uploadedPhotos);
 }
 
 export async function getReviews() {
-  return selectMany("reviews");
+  const { uploadedPhotos } = await getActiveSiteMediaState();
+  const rows = await selectMany("reviews");
+  return buildDynamicReviews(rows, uploadedPhotos);
 }
 
 export function addReview(review) {
@@ -255,12 +257,16 @@ export function addReview(review) {
 export async function getAdminCollection(collection) {
   if (!adminTables.has(collection)) return null;
   if (collection === "blogs") {
-    const { uploadedPhotos } = readSiteMediaState();
+    const { uploadedPhotos } = await getActiveSiteMediaState();
     return buildDynamicBlogs(uploadedPhotos).map(normalizeAdminBlog);
   }
   if (collection === "gallery") {
-    const { uploadedPhotos } = readSiteMediaState();
+    const { uploadedPhotos } = await getActiveSiteMediaState();
     return buildDynamicGalleries(uploadedPhotos);
+  }
+  if (collection === "reviews") {
+    const { uploadedPhotos } = await getActiveSiteMediaState();
+    return buildDynamicReviews(await selectMany(collection), uploadedPhotos);
   }
   const rows = await selectMany(collection);
   if (collection === "packages") return rows.map(normalizeAdminPackage);

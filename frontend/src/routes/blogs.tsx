@@ -6,31 +6,16 @@ import { PageShell } from "@/components/site/PageShell";
 import { PageHero } from "@/components/site/PageHero";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import destKerala from "@/assets/dest-kerala.jpg";
-import destLadakh from "@/assets/dest-ladakh.jpg";
-import destRaj from "@/assets/dest-rajasthan.jpg";
-import destVaranasi from "@/assets/dest-varanasi.jpg";
-import foodChaat from "@/assets/food-chaat.jpg";
 import heroTaj from "@/assets/hero-taj.jpg";
 import { getBlogs, type BlogRecord } from "@/lib/api";
+import { resolveSiteImageUrl } from "@/lib/media-assets";
 
 export const Route = { component: BlogsPage };
 
 const BASE_CATS = ["All", "Kashmir", "Sikkim", "Himalayas", "Temples & Heritage", "India Highlights"];
 
-const blogImages: Record<string, string> = {
-  heroTaj,
-  destKerala,
-  destLadakh,
-  destRaj,
-  destVaranasi,
-  foodChaat,
-};
-
 function resolveBlogImg(imageKey: string) {
-  if (!imageKey) return heroTaj;
-  if (imageKey.startsWith("/") || imageKey.startsWith("http")) return imageKey;
-  return blogImages[imageKey] ?? heroTaj;
+  return resolveSiteImageUrl(imageKey, "heroTaj");
 }
 
 function BlogsPage() {
@@ -89,6 +74,9 @@ function BlogsPage() {
                 <img
                   src={resolveBlogImg(featured.image)}
                   alt={featured.title}
+                  onError={(e) => {
+                    e.currentTarget.src = heroTaj;
+                  }}
                   className={`h-full w-full object-cover ${
                     featured.orientation === "portrait" ? "object-top" : "object-center"
                   }`}
@@ -190,6 +178,9 @@ function BlogCard({ blog }: { blog: BlogRecord }) {
         <img
           src={image}
           alt={blog.title}
+          onError={(e) => {
+            e.currentTarget.src = heroTaj;
+          }}
           className={`h-full w-full object-cover ${
             blog.orientation === "portrait" ? "object-top" : "object-center"
           }`}

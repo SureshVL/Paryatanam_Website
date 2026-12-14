@@ -6,6 +6,7 @@ import { PageShell } from "@/components/site/PageShell";
 import { PageHero } from "@/components/site/PageHero";
 import { Button } from "@/components/ui/button";
 import { getGalleries, type GalleryPhotoItem } from "@/lib/api";
+import { resolveSiteImageUrl } from "@/lib/media-assets";
 import destHimalaya from "@/assets/dest-himalaya.jpg";
 
 export const Route = { component: PublicGalleryPage };
@@ -119,9 +120,12 @@ function PublicGalleryPage() {
                         className="block w-full overflow-hidden bg-muted text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <img
-                          src={photo.url}
+                          src={resolveSiteImageUrl(photo.url, "destHimalaya")}
                           alt={photo.title}
                           loading="lazy"
+                          onError={(e) => {
+                            e.currentTarget.src = destHimalaya;
+                          }}
                           className={`w-full object-cover transition-transform duration-500 group-hover:scale-[1.03] ${
                             photo.orientation === "portrait"
                               ? "aspect-[3/4] object-top"
@@ -190,8 +194,11 @@ function PublicGalleryPage() {
             </div>
             <div className="flex max-h-[78vh] items-center justify-center bg-black p-2">
               <img
-                src={lightbox.url}
+                src={resolveSiteImageUrl(lightbox.url, "destHimalaya")}
                 alt={lightbox.title}
+                onError={(e) => {
+                  e.currentTarget.src = destHimalaya;
+                }}
                 className="max-h-[74vh] w-auto max-w-full object-contain"
               />
             </div>

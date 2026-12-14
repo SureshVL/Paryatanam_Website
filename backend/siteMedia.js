@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PHOTO_BLOGS, PHOTO_GALLERIES, PHOTO_TESTIMONIES } from "./photoStories.js";
+import { fetchVpsManifest, getVpsConfig } from "./vpsMedia.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.join(__dirname, "data");
@@ -32,6 +33,18 @@ export function sanitizeExtension(filename, mimeType) {
   if (mimeType === "image/gif") return ".gif";
   if (mimeType === "image/avif") return ".avif";
   return ".jpg";
+}
+
+export function detectImageSignature(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (buf.slice(0, 3).toString("ascii") === "GIF") return "image/gif";
+  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  if (buf.slice(4, 8).toString("ascii") === "ftyp") return "image/avif";
+  return null;
 }
 
 function classifyResolution(width, height) {
@@ -459,6 +472,20 @@ export function reconcileSiteMediaState() {
     changed = true;
   }
 
+  // Prune stale slotAssignments referencing missing local /uploads/site-photos/ files
+  const liveUploadUrls = new Set(reconciled.map((p) => p.url));
+  for (const [slotKey, assigned] of Object.entries(slotAssignments)) {
+    const pubUrl = assigned?.publicUrl;
+    if (
+      typeof pubUrl === "string" &&
+      pubUrl.startsWith("/uploads/site-photos/") &&
+      !liveUploadUrls.has(pubUrl)
+    ) {
+      delete slotAssignments[slotKey];
+      changed = true;
+    }
+  }
+
   const sorted = sortPhotosByResolution(reconciled);
   const nextState = {
     uploadedPhotos: sorted,
@@ -474,6 +501,35 @@ export function reconcileSiteMediaState() {
 
 export function readSiteMediaState() {
   return reconcileSiteMediaState();
+}
+
+export async function getActiveSiteMediaState({ bypassCache = false } = {}) {
+  const cfg = getVpsConfig();
+  if (!cfg.configured) {
+    return {
+      ...readSiteMediaState(),
+      storageMode: "local-fallback",
+      vpsHost: cfg.vpsHost,
+      vpsError: cfg.error || null,
+    };
+  }
+
+  try {
+    const manifest = await fetchVpsManifest({ bypassCache });
+    return {
+      ...manifest,
+      storageMode: "vps-connected",
+      vpsHost: cfg.vpsHost,
+      vpsError: null,
+    };
+  } catch (err) {
+    return {
+      ...readSiteMediaState(),
+      storageMode: "vps-error",
+      vpsHost: cfg.vpsHost,
+      vpsError: err?.message || "Could not reach VPS media storage.",
+    };
+  }
 }
 
 export function saveUploadedSitePhoto({
@@ -523,7 +579,11 @@ export function saveUploadedSitePhoto({
   const ext = sanitizeExtension(filename, mimeType);
   const diskFilename = `${id}${ext}`;
   ensureMediaDirs();
-  fs.writeFileSync(path.join(UPLOADS_DIR, diskFilename), buffer);
+  const targetPath = path.resolve(UPLOADS_DIR, diskFilename);
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error("Invalid upload target path");
+  }
+  fs.writeFileSync(targetPath, buffer);
 
   const meta = getImageMetadataFromBuffer(buffer, width, height);
   const photoRecord = {
@@ -561,8 +621,8 @@ export function deleteSiteMediaUpload(targetId) {
   const target = state.uploadedPhotos.find((p) => p.id === targetId);
   if (target?.url) {
     const filename = path.basename(target.url);
-    const filePath = path.join(UPLOADS_DIR, filename);
-    if (fs.existsSync(filePath)) {
+    const filePath = path.resolve(UPLOADS_DIR, filename);
+    if (filePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
   }

@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import heroTaj from "@/assets/hero-taj.jpg";
 import { getBlog, getBlogs, getGalleries } from "@/lib/api";
+import { resolveSiteImageUrl } from "@/lib/media-assets";
 
 export const Route = { component: BlogDetails };
 
@@ -30,10 +31,7 @@ function BlogDetails() {
     queryFn: getGalleries,
   });
 
-  const coverSrc =
-    blog?.image && (blog.image.startsWith("/") || blog.image.startsWith("http"))
-      ? blog.image
-      : heroTaj;
+  const coverSrc = resolveSiteImageUrl(blog?.image, "heroTaj");
 
   const matchingGallery = galleries.find((g) => g.id === blog?.galleryGroup);
   const relatedBlogs = allBlogs
@@ -172,9 +170,12 @@ function BlogDetails() {
                       >
                         <div className="aspect-[4/3] overflow-hidden bg-muted">
                           <img
-                            src={p.url}
+                            src={resolveSiteImageUrl(p.url, "heroTaj")}
                             alt={p.title}
                             loading="lazy"
+                            onError={(e) => {
+                              e.currentTarget.src = heroTaj;
+                            }}
                             className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
                               p.orientation === "portrait" ? "object-top" : "object-center"
                             }`}
@@ -201,9 +202,12 @@ function BlogDetails() {
                     >
                       <div className="aspect-[4/3] overflow-hidden bg-muted">
                         <img
-                          src={rb.image}
+                          src={resolveSiteImageUrl(rb.image, "heroTaj")}
                           alt={rb.title}
                           loading="lazy"
+                          onError={(e) => {
+                            e.currentTarget.src = heroTaj;
+                          }}
                           className={`h-full w-full object-cover ${
                             rb.orientation === "portrait" ? "object-top" : "object-center"
                           }`}

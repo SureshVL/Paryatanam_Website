@@ -946,9 +946,62 @@ function classifyPhotoRegion(name) {
   };
 }
 
+function fallbackKeyForCategory(groupOrCat, idx = 0) {
+  const lower = String(groupOrCat || "").toLowerCase();
+  if (/kashmir|srinagar|tulip|dal lake/.test(lower)) {
+    return idx % 2 === 0 ? "destHimalaya" : "destRajasthan";
+  }
+  if (/sikkim|rumtek|harbhajan|nathula|east sikkim/.test(lower)) {
+    return idx % 2 === 0 ? "destLadakh" : "destHimalaya";
+  }
+  if (/himalaya|peak|flower|cineraria/.test(lower)) {
+    return idx % 2 === 0 ? "destHimalaya" : "destLadakh";
+  }
+  if (/temple|heritage|shrine|ratha|goshala|dravidian|fountain|stone/.test(lower)) {
+    return idx % 2 === 0 ? "destTemple" : "heritageHampi";
+  }
+  return "heroTaj";
+}
+
+function buildLiveMediaLookup(uploadedPhotos = []) {
+  const liveUrls = new Set();
+  const byBasename = new Map();
+  for (const p of uploadedPhotos) {
+    if (!p?.url) continue;
+    liveUrls.add(p.url);
+    const fname = String(p.url).split("?")[0].split("/").pop();
+    if (fname && !byBasename.has(fname)) {
+      byBasename.set(fname, p.url);
+    }
+  }
+  return { liveUrls, byBasename };
+}
+
+function resolveAvailableImage(url, groupOrCat, lookup, idx = 0) {
+  if (!url) return fallbackKeyForCategory(groupOrCat, idx);
+  if (lookup.liveUrls.has(url)) return url;
+  if (url.startsWith("/uploads/site-photos/")) {
+    const fname = url.split("?")[0].split("/").pop();
+    if (fname && lookup.byBasename.has(fname)) {
+      return lookup.byBasename.get(fname);
+    }
+    return fallbackKeyForCategory(groupOrCat, idx);
+  }
+  return url;
+}
+
 export function buildDynamicBlogs(uploadedPhotos = []) {
-  const curatedByUrl = new Map(PHOTO_BLOGS.map((b) => [b.image, b]));
-  const dynamicBlogs = [...PHOTO_BLOGS];
+  const lookup = buildLiveMediaLookup(uploadedPhotos);
+  const curatedByUrl = new Map();
+  const dynamicBlogs = PHOTO_BLOGS.map((b, idx) => {
+    const resolved = resolveAvailableImage(b.image, b.galleryGroup || b.category, lookup, idx);
+    curatedByUrl.set(b.image, b);
+    curatedByUrl.set(resolved, b);
+    return {
+      ...b,
+      image: resolved,
+    };
+  });
 
   uploadedPhotos.forEach((photo, idx) => {
     if (!photo?.url || curatedByUrl.has(photo.url)) return;
@@ -985,7 +1038,7 @@ export function buildDynamicBlogs(uploadedPhotos = []) {
       excerpt: `High-resolution ${dims} capture preserved in our real India travel archive (${sourceLabel}).`,
       paragraphs: [
         `Captured in ${dims} resolution (${photo.resolutionTier || "High-Res"}), "${cleanTitle}" is part of our verified real-photography collection from ${region.location}.`,
-        `Every photo synced through our Real Photo Studio is indexed cleanly so travellers can revisit the landscape, lighting, and atmosphere without losing quality across reloads.`,
+        `Every photo synced through our Real Photo Studio is hosted cleanly so travellers can revisit the landscape, lighting, and atmosphere without losing quality across reloads.`,
       ],
     };
 
@@ -997,12 +1050,27 @@ export function buildDynamicBlogs(uploadedPhotos = []) {
 }
 
 export function buildDynamicGalleries(uploadedPhotos = []) {
+  const lookup = buildLiveMediaLookup(uploadedPhotos);
   const blogs = buildDynamicBlogs(uploadedPhotos);
-  const blogSlugByUrl = new Map(blogs.map((b) => [b.image, b.slug]));
+  const blogSlugByUrl = new Map(PHOTO_BLOGS.map((b) => [b.image, b.slug]));
+  for (const b of blogs) {
+    if (!blogSlugByUrl.has(b.image)) {
+      blogSlugByUrl.set(b.image, b.slug);
+    }
+  }
 
+  const seenCuratedUrls = new Set();
   const collections = PHOTO_GALLERIES.map((g) => ({
     ...g,
-    photos: g.photos.map((p) => ({ ...p })),
+    photos: g.photos.map((p, idx) => {
+      const resolvedUrl = resolveAvailableImage(p.url, g.id, lookup, idx);
+      seenCuratedUrls.add(p.url);
+      seenCuratedUrls.add(resolvedUrl);
+      return {
+        ...p,
+        url: resolvedUrl,
+      };
+    }),
   }));
 
   const extraCollection = {
@@ -1016,10 +1084,8 @@ export function buildDynamicGalleries(uploadedPhotos = []) {
   const byId = new Map(collections.map((c) => [c.id, c]));
   byId.set(extraCollection.id, extraCollection);
 
-  const seenUrls = new Set(collections.flatMap((c) => c.photos.map((p) => p.url)));
-
   for (const photo of uploadedPhotos) {
-    if (!photo?.url || seenUrls.has(photo.url)) continue;
+    if (!photo?.url || seenCuratedUrls.has(photo.url)) continue;
     const cleanTitle = stripPhotoExt(photo.name);
     const region = classifyPhotoRegion(cleanTitle);
     const target = byId.get(region.galleryGroup) ?? extraCollection;
@@ -1031,9 +1097,24 @@ export function buildDynamicGalleries(uploadedPhotos = []) {
       orientation: photo.orientation || "landscape",
       blogSlug: blogSlugByUrl.get(photo.url) || slugifyPhotoTitle(cleanTitle, photo.id),
     });
-    seenUrls.add(photo.url);
+    seenCuratedUrls.add(photo.url);
   }
 
   return extraCollection.photos.length > 0 ? [...collections, extraCollection] : collections;
 }
+
+export function buildDynamicReviews(reviewsList = PHOTO_TESTIMONIES, uploadedPhotos = []) {
+  const lookup = buildLiveMediaLookup(uploadedPhotos);
+  return reviewsList.map((rev, rIdx) => ({
+    ...rev,
+    photos: Array.isArray(rev.photos)
+      ? rev.photos.map((p, pIdx) => ({
+          ...p,
+          url: resolveAvailableImage(p.url, rev.target, lookup, rIdx + pIdx),
+        }))
+      : [],
+  }));
+}
+
+
 

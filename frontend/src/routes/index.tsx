@@ -45,6 +45,7 @@ import {
   type WebsiteImageSlotKey,
 } from "@/lib/drive-media-context";
 import { getBlogs, getReviews, type ReviewPhoto } from "@/lib/api";
+import { resolveSiteImageUrl } from "@/lib/media-assets";
 
 import heroTaj from "@/assets/hero-taj.jpg";
 import heroTemple from "@/assets/hero-temple.jpg";
@@ -1162,9 +1163,12 @@ function Testimonials() {
                       title={p.title}
                     >
                       <img
-                        src={p.url}
+                        src={resolveSiteImageUrl(p.url, "heroTaj")}
                         alt={p.title}
                         loading="lazy"
+                        onError={(e) => {
+                          e.currentTarget.src = heroTaj;
+                        }}
                         className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
                           p.orientation === "portrait" ? "object-top" : "object-center"
                         }`}
@@ -1251,8 +1255,11 @@ function Testimonials() {
             </div>
             <div className="flex max-h-[75vh] items-center justify-center bg-black p-2">
               <img
-                src={previewPhoto.photo.url}
+                src={resolveSiteImageUrl(previewPhoto.photo.url, "heroTaj")}
                 alt={previewPhoto.photo.title}
+                onError={(e) => {
+                  e.currentTarget.src = heroTaj;
+                }}
                 className="max-h-[70vh] w-auto max-w-full object-contain"
               />
             </div>
@@ -1301,9 +1308,12 @@ function BlogsSection() {
             >
               <div className="img-zoom aspect-[16/10] bg-muted">
                 <img
-                  src={p.image.startsWith("/") ? p.image : heroTaj}
+                  src={resolveSiteImageUrl(p.image, "heroTaj")}
                   alt={p.title}
                   loading="lazy"
+                  onError={(e) => {
+                    e.currentTarget.src = heroTaj;
+                  }}
                   className={`h-full w-full object-cover ${
                     p.orientation === "portrait" ? "object-top" : "object-center"
                   }`}

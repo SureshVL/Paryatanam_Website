@@ -22,6 +22,11 @@ import {
   type DriveFolder,
   type DrivePhoto,
 } from "./google-drive";
+import {
+  getAllBackedUpPhotos,
+  removePhotoBackup,
+  savePhotoBackup,
+} from "./photo-backup-db";
 
 export type WebsiteImageSlotKey =
   | "heroTemple"
@@ -115,8 +120,14 @@ type DriveMediaContextValue = {
   isUploading: boolean;
   isSyncingWebsite: boolean;
   isCachingDrive: boolean;
+  isSyncingVps: boolean;
   driveSyncProgress: { total: number; cached: number } | null;
+  vpsSyncProgress: { total: number; synced: number } | null;
   driveError: string | null;
+  storageMode: "vps-connected" | "vps-error" | "local-fallback";
+  vpsHost: string | null;
+  vpsError: string | null;
+  backupCount: number;
   preferredAccountEmail: string;
   setPreferredAccountEmail: (email: string) => void;
   photos: UnifiedPhoto[];
@@ -132,6 +143,8 @@ type DriveMediaContextValue = {
   connectGoogleDrive: (loginHint?: string) => Promise<void>;
   disconnectGoogleDrive: () => Promise<void>;
   refreshPhotos: (folderId?: string, query?: string) => Promise<void>;
+  refreshSiteMedia: () => Promise<void>;
+  syncToVps: () => Promise<{ synced: number; total: number }>;
   uploadLocalPhotos: (files: FileList | File[]) => Promise<UploadedSitePhoto[]>;
   importGooglePhotosLink: (url: string) => Promise<UploadedSitePhoto[]>;
   deleteUploadedPhoto: (uploadId: string) => Promise<void>;
@@ -226,11 +239,22 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
   const [isUploading, setIsUploading] = useState(false);
   const [isSyncingWebsite, setIsSyncingWebsite] = useState(false);
   const [isCachingDrive, setIsCachingDrive] = useState(false);
+  const [isSyncingVps, setIsSyncingVps] = useState(false);
   const [driveSyncProgress, setDriveSyncProgress] = useState<{
     total: number;
     cached: number;
   } | null>(null);
+  const [vpsSyncProgress, setVpsSyncProgress] = useState<{
+    total: number;
+    synced: number;
+  } | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
+  const [storageMode, setStorageMode] = useState<"vps-connected" | "vps-error" | "local-fallback">(
+    "local-fallback"
+  );
+  const [vpsHost, setVpsHost] = useState<string | null>(null);
+  const [vpsError, setVpsError] = useState<string | null>(null);
+  const [backupCount, setBackupCount] = useState<number>(0);
   const [preferredAccountEmail, setPreferredAccountEmailState] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(PREFERRED_EMAIL_KEY);
@@ -260,6 +284,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
   const uploadedPhotosRef = useRef<UploadedSitePhoto[]>(uploadedPhotos);
   uploadedPhotosRef.current = uploadedPhotos;
   const cachingInFlightRef = useRef<Set<string>>(new Set());
+  const autoAssignRef = useRef<((sourcePhotos?: UnifiedPhoto[]) => Promise<number>) | null>(null);
 
   const invalidateStoryCaches = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ["galleries"] });
@@ -295,32 +320,216 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
     []
   );
 
-  // Hydrate persistent uploaded photos + slot assignments from server on mount
-  useEffect(() => {
-    let active = true;
-    fetch("/api/site-media")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!active || !data) return;
-        if (Array.isArray(data.uploadedPhotos)) {
-          setUploadedPhotos(data.uploadedPhotos);
+  const syncServerPhotosToBackup = useCallback(async (serverPhotos: UploadedSitePhoto[]) => {
+    try {
+      const existing = await getAllBackedUpPhotos();
+      const existingIds = new Set(existing.map((b) => b.id));
+      const missing = serverPhotos.filter((p) => !existingIds.has(p.id) && p.url);
+      for (const p of missing.slice(0, 120)) {
+        try {
+          const res = await fetch(p.url);
+          if (!res.ok) continue;
+          const blob = await res.blob();
+          if (blob.size < 1024) continue;
+          await savePhotoBackup({
+            id: p.id,
+            name: p.name,
+            mimeType: p.mimeType || blob.type || "image/jpeg",
+            width: p.width,
+            height: p.height,
+            source: p.source,
+            driveFileId: p.driveFileId,
+            url: p.url,
+            blob,
+            savedAt: Date.now(),
+          });
+        } catch {
+          // ignore individual backup fetch failure
         }
-        if (data.slotAssignments && typeof data.slotAssignments === "object") {
-          setSlotAssignments(data.slotAssignments);
+      }
+    } catch {
+      // ignore IndexedDB unavailability
+    }
+  }, []);
+
+  const restoreBackupsToServer = useCallback(async () => {
+    try {
+      const backups = await getAllBackedUpPhotos();
+      setBackupCount(backups.length);
+      if (backups.length === 0) return;
+
+      const restored: UploadedSitePhoto[] = [];
+      for (const item of backups) {
+        try {
+          const dataUrl = await blobToDataUrl(item.blob);
+          const res = await fetch("/api/site-media/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              filename: item.name,
+              mimeType: item.mimeType || "image/jpeg",
+              dataUrl,
+              width: item.width,
+              height: item.height,
+              driveFileId: item.driveFileId,
+              source: item.source,
+            }),
+          });
+          if (res.ok) {
+            const saved: UploadedSitePhoto = await res.json();
+            restored.push(saved);
+            setUploadedPhotos((prev) =>
+              prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
+            );
+          }
+        } catch {
+          // continue restoring remaining items
+        }
+      }
+
+      if (restored.length > 0) {
+        const unifiedRestored: UnifiedPhoto[] = restored.map((u) => ({
+          id: u.id,
+          source: u.source === "drive" ? "drive" : u.source === "google-photos" ? "google-photos" : "upload",
+          driveFileId: u.driveFileId,
+          uploadId: u.id,
+          publicUrl: u.url,
+          name: u.name,
+          mimeType: u.mimeType,
+          sizeBytes: u.sizeBytes,
+          width: u.width,
+          height: u.height,
+          megapixels: u.megapixels,
+          resolutionTier: u.resolutionTier,
+          orientation: u.orientation,
+        }));
+        await autoAssignRef.current?.(unifiedRestored);
+        invalidateStoryCaches();
+      }
+    } catch {
+      // ignore restore failure
+    }
+  }, [invalidateStoryCaches]);
+
+  const refreshSiteMedia = useCallback(async () => {
+    try {
+      const [mediaRes, backups] = await Promise.all([
+        fetch("/api/site-media"),
+        getAllBackedUpPhotos().catch(() => []),
+      ]);
+      setBackupCount(backups.length);
+      if (!mediaRes.ok) return;
+      const data = await mediaRes.json();
+      if (!data) return;
+
+      const mode =
+        data.storageMode === "vps-connected" || data.storageMode === "vps-error"
+          ? data.storageMode
+          : "local-fallback";
+      setStorageMode(mode);
+      setVpsHost(data.vpsHost ?? null);
+      setVpsError(data.vpsError ?? null);
+
+      const serverPhotos = Array.isArray(data.uploadedPhotos) ? data.uploadedPhotos : [];
+      setUploadedPhotos(serverPhotos);
+      if (data.slotAssignments && typeof data.slotAssignments === "object") {
+        setSlotAssignments(data.slotAssignments);
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(data.slotAssignments));
+        } catch {
+          // ignore
+        }
+      }
+
+      if (serverPhotos.length === 0) {
+        await restoreBackupsToServer();
+      } else {
+        void syncServerPhotosToBackup(serverPhotos);
+      }
+    } catch {
+      // fallback cleanly to localStorage state
+    }
+  }, [restoreBackupsToServer, syncServerPhotosToBackup]);
+
+  // Hydrate persistent uploaded photos + slot assignments from server/VPS on mount
+  useEffect(() => {
+    void refreshSiteMedia();
+  }, [refreshSiteMedia]);
+
+  const syncToVps = useCallback(async () => {
+    setIsSyncingVps(true);
+    setVpsSyncProgress(null);
+    setVpsError(null);
+    let syncedCount = 0;
+
+    try {
+      const serverSyncRes = await fetch("/api/site-media/sync-vps", { method: "POST" });
+      if (!serverSyncRes.ok) {
+        const err = await serverSyncRes.json().catch(() => ({}));
+        throw new Error(err?.message || "Could not connect to VPS storage.");
+      }
+      const serverSyncData = await serverSyncRes.json();
+      syncedCount += Number(serverSyncData?.synced ?? 0);
+
+      const existingIds = new Set(
+        (serverSyncData?.state?.uploadedPhotos ?? uploadedPhotosRef.current).map((p: UploadedSitePhoto) => p.id)
+      );
+      const backups = await getAllBackedUpPhotos().catch(() => []);
+      setBackupCount(backups.length);
+      const pendingBackups = backups.filter((b) => !existingIds.has(b.id));
+
+      if (pendingBackups.length > 0) {
+        setVpsSyncProgress({ total: pendingBackups.length, synced: 0 });
+        for (let i = 0; i < pendingBackups.length; i++) {
+          const item = pendingBackups[i];
           try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(data.slotAssignments));
+            const dataUrl = await blobToDataUrl(item.blob);
+            const res = await fetch("/api/site-media/upload", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                filename: item.name,
+                mimeType: item.mimeType || "image/jpeg",
+                dataUrl,
+                width: item.width,
+                height: item.height,
+                driveFileId: item.driveFileId,
+                source: item.source,
+              }),
+            });
+            if (res.ok) {
+              syncedCount++;
+            }
           } catch {
-            // ignore
+            // continue syncing remaining backup photos
+          } finally {
+            setVpsSyncProgress({ total: pendingBackups.length, synced: i + 1 });
           }
         }
-      })
-      .catch(() => {
-        // fallback cleanly to localStorage state
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+      }
+
+      const finalRes = await fetch("/api/site-media");
+      const finalData = finalRes.ok ? await finalRes.json() : serverSyncData?.state;
+      const finalPhotos: UploadedSitePhoto[] = Array.isArray(finalData?.uploadedPhotos)
+        ? finalData.uploadedPhotos
+        : [];
+      setUploadedPhotos(finalPhotos);
+      if (finalData?.slotAssignments) {
+        setSlotAssignments(finalData.slotAssignments);
+      }
+      setStorageMode(finalData?.storageMode ?? "vps-connected");
+      setVpsHost(finalData?.vpsHost ?? null);
+      invalidateStoryCaches();
+
+      return { synced: syncedCount, total: finalPhotos.length };
+    } catch (err: any) {
+      setVpsError(err?.message || "Failed to push photos to VPS.");
+      throw err;
+    } finally {
+      setIsSyncingVps(false);
+      setVpsSyncProgress(null);
+    }
+  }, [invalidateStoryCaches]);
 
   const cacheDrivePhotosToServer = useCallback(
     async (loadedPhotos: DrivePhoto[], token: string) => {
@@ -380,6 +589,18 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
               if (res.ok) {
                 const saved: UploadedSitePhoto = await res.json();
                 anySaved = true;
+                void savePhotoBackup({
+                  id: saved.id,
+                  name: saved.name,
+                  mimeType: saved.mimeType || blob.type || "image/jpeg",
+                  width: saved.width,
+                  height: saved.height,
+                  source: saved.source,
+                  driveFileId: saved.driveFileId,
+                  url: saved.url,
+                  blob,
+                  savedAt: Date.now(),
+                });
                 setUploadedPhotos((prev) =>
                   prev.some((p) => p.id === saved.id) ? prev : [saved, ...prev]
                 );
@@ -665,6 +886,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
     },
     [photos, ensurePersistedPhoto, persistSlotsToBackend]
   );
+  autoAssignRef.current = autoAssignBestHighResPhotos;
 
   const connectGoogleDrive = useCallback(
     async (loginHint?: string) => {
@@ -769,6 +991,18 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
           }
           const saved: UploadedSitePhoto = await res.json();
           savedList.push(saved);
+          void savePhotoBackup({
+            id: saved.id,
+            name: saved.name,
+            mimeType: saved.mimeType || file.type || "image/jpeg",
+            width: saved.width,
+            height: saved.height,
+            source: saved.source,
+            driveFileId: saved.driveFileId,
+            url: saved.url,
+            blob: file,
+            savedAt: Date.now(),
+          });
         }
         if (savedList.length > 0) {
           setUploadedPhotos((prev) => {
@@ -805,6 +1039,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
             const existingIds = new Set(imported.map((s) => s.id));
             return [...imported, ...prev.filter((p) => !existingIds.has(p.id))];
           });
+          void syncServerPhotosToBackup(imported);
           invalidateStoryCaches();
         }
         return imported;
@@ -812,7 +1047,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         setIsUploading(false);
       }
     },
-    [invalidateStoryCaches]
+    [invalidateStoryCaches, syncServerPhotosToBackup]
   );
 
   const deleteUploadedPhoto = useCallback(
@@ -829,6 +1064,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         } catch {
           // ignore
         }
+        void removePhotoBackup(uploadId);
         invalidateStoryCaches();
       }
     },
@@ -900,8 +1136,14 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         isUploading,
         isSyncingWebsite,
         isCachingDrive,
+        isSyncingVps,
         driveSyncProgress,
+        vpsSyncProgress,
         driveError,
+        storageMode,
+        vpsHost,
+        vpsError,
+        backupCount,
         preferredAccountEmail,
         setPreferredAccountEmail,
         photos,
@@ -917,6 +1159,8 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         connectGoogleDrive,
         disconnectGoogleDrive,
         refreshPhotos,
+        refreshSiteMedia,
+        syncToVps,
         uploadLocalPhotos,
         importGooglePhotosLink,
         deleteUploadedPhoto,
