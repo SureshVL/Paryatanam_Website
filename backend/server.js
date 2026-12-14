@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { supabase } from "./supabase.js";
@@ -22,6 +23,7 @@ import {
   readSiteMediaState,
   saveUploadedSitePhoto,
   updateSiteMediaSlots,
+  writeSiteMediaState,
 } from "./siteMedia.js";
 import {
   checkVpsHealth,
@@ -42,7 +44,48 @@ const demoSessions = new Map();
 function getToken(req) {
   const header = req.headers.authorization;
   if (!header?.startsWith("Bearer ")) return null;
-  return header.slice(7);
+  return header.slice(7).trim();
+}
+
+function timingSafeMatch(provided, expected) {
+  if (!expected) return false;
+  const a = Buffer.from(String(provided || ""), "utf8");
+  const b = Buffer.from(String(expected), "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function requireVpsMediaToken(req, res, next) {
+  const expectedToken = String(process.env.VPS_MEDIA_TOKEN || "").trim();
+  if (!expectedToken) {
+    return res.status(503).json({
+      message: "VPS_MEDIA_TOKEN is not configured in the server environment.",
+    });
+  }
+  const token = getToken(req);
+  if (!token || !timingSafeMatch(token, expectedToken)) {
+    return res.status(401).json({
+      message: "Unauthorized: invalid or missing VPS_MEDIA_TOKEN",
+    });
+  }
+  next();
+}
+
+function toLocalUploadUrlIfMatching(rawUrl) {
+  if (typeof rawUrl !== "string") return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("/uploads/site-photos/")) {
+    return `/uploads/site-photos/${path.basename(trimmed)}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.pathname.startsWith("/uploads/site-photos/")) {
+      return `/uploads/site-photos/${path.basename(parsed.pathname)}`;
+    }
+  } catch {
+    // keep external URLs as-is
+  }
+  return trimmed;
 }
 
 function isNetworkError(error) {
@@ -830,6 +873,154 @@ export function registerApiRoutes(app) {
       }
 
       res.status(201).json({ imported });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  // Built-in /media-api/* receiver routes for Full-App VPS deployments (paryatanambharati.com)
+  app.get("/media-api/health", (_req, res) => {
+    try {
+      const state = readSiteMediaState();
+      const expectedToken = String(process.env.VPS_MEDIA_TOKEN || "").trim();
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        ok: true,
+        service: "paryatanam-fullapp-media",
+        mediaCount: state.uploadedPhotos.length,
+        storageDir: UPLOADS_DIR,
+        tokenConfigured: Boolean(expectedToken),
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.get("/media-api/manifest", (_req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      res.json(readSiteMediaState());
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.post("/media-api/upload", requireVpsMediaToken, (req, res) => {
+    try {
+      const {
+        filename = "photo.jpg",
+        mimeType = "image/jpeg",
+        dataUrl,
+        width = 0,
+        height = 0,
+        driveFileId,
+        googlePhotosUrl,
+        source = "upload",
+        identifiedTitle,
+        aiCategory,
+        aiLocation,
+        aiSummary,
+        matchedSlotKey,
+      } = req.body ?? {};
+
+      if (typeof dataUrl !== "string" || !dataUrl.length) {
+        return res.status(400).json({ message: "Image dataUrl is required" });
+      }
+
+      const base64Part = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+      const buffer = Buffer.from(base64Part, "base64");
+      if (!buffer.length) {
+        return res.status(400).json({ message: "Empty image payload" });
+      }
+
+      const detectedMime = detectImageSignature(buffer);
+      if (!detectedMime) {
+        return res.status(400).json({
+          message: "Only valid JPG, PNG, WebP, GIF, or AVIF images are accepted.",
+        });
+      }
+
+      const { photo, deduplicated } = saveUploadedSitePhoto({
+        filename,
+        mimeType: detectedMime || mimeType,
+        buffer,
+        width,
+        height,
+        driveFileId,
+        googlePhotosUrl,
+        source,
+        identifiedTitle,
+        aiCategory,
+        aiLocation,
+        aiSummary,
+        matchedSlotKey,
+      });
+
+      res.status(deduplicated ? 200 : 201).json({ photo, deduplicated });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.put("/media-api/metadata", requireVpsMediaToken, (req, res) => {
+    try {
+      const updates = Array.isArray(req.body?.updates) ? req.body.updates : [];
+      const state = readSiteMediaState();
+      const byId = new Map(updates.map((u) => [u.id, u]));
+      const byHash = new Map(updates.filter((u) => u.contentHash).map((u) => [u.contentHash, u]));
+
+      let updatedCount = 0;
+      state.uploadedPhotos = state.uploadedPhotos.map((p) => {
+        const match = byId.get(p.id) || (p.contentHash ? byHash.get(p.contentHash) : null);
+        if (!match) return p;
+        updatedCount++;
+        return {
+          ...p,
+          name: match.name ? String(match.name).slice(0, 180) : p.name,
+          identifiedTitle: match.identifiedTitle ?? p.identifiedTitle,
+          aiCategory: match.aiCategory ?? p.aiCategory,
+          aiLocation: match.aiLocation ?? p.aiLocation,
+          aiSummary: match.aiSummary ?? p.aiSummary,
+          matchedSlotKey: match.matchedSlotKey ?? p.matchedSlotKey,
+        };
+      });
+
+      writeSiteMediaState(state);
+      res.json({ updatedCount, uploadedPhotos: state.uploadedPhotos });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.put("/media-api/slots", requireVpsMediaToken, (req, res) => {
+    try {
+      const slotAssignments = req.body?.slotAssignments;
+      if (!slotAssignments || typeof slotAssignments !== "object" || Array.isArray(slotAssignments)) {
+        return res.status(400).json({ message: "slotAssignments object is required" });
+      }
+
+      const normalizedSlots = {};
+      for (const [key, assigned] of Object.entries(slotAssignments)) {
+        if (!assigned || typeof assigned !== "object") continue;
+        normalizedSlots[key] = {
+          ...assigned,
+          publicUrl: assigned.publicUrl
+            ? toLocalUploadUrlIfMatching(assigned.publicUrl)
+            : assigned.publicUrl,
+        };
+      }
+
+      const updated = updateSiteMediaSlots(normalizedSlots);
+      res.json({ slotAssignments: updated });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.delete("/media-api/uploads/:id", requireVpsMediaToken, (req, res) => {
+    try {
+      const state = deleteSiteMediaUpload(req.params.id);
+      res.json(state);
     } catch (error) {
       handleError(res, error);
     }

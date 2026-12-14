@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import {
   AlertCircle,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -136,10 +137,23 @@ function DrivePhotosPage() {
   const [shareLink, setShareLink] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [showVpsGuide, setShowVpsGuide] = useState(false);
+  const [copiedVpsCmd, setCopiedVpsCmd] = useState<string | null>(null);
   const [vpsUrlInput, setVpsUrlInput] = useState("https://paryatanambharati.com");
   const [vpsTokenInput, setVpsTokenInput] = useState("");
   const [lightboxPhoto, setLightboxPhoto] = useState<UnifiedPhoto | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const copyCommand = async (key: string, command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopiedVpsCmd(key);
+      window.setTimeout(() => {
+        setCopiedVpsCmd((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const heroImageUrl = useMemo(() => {
     const landscapeReal = photos.find((p) => p.publicUrl && p.orientation === "landscape");
@@ -582,26 +596,100 @@ function DrivePhotosPage() {
             )}
 
             {showVpsGuide && (
-              <div className="rounded-lg border border-border bg-background p-3.5 space-y-2.5 text-[11px] leading-relaxed text-muted-foreground">
-                <p className="font-semibold text-foreground">
-                  Quick Hostinger VPS Receiver Commands (paryatanambharati.com)
-                </p>
-                <ol className="list-decimal pl-4 space-y-1.5">
-                  <li>
-                    Create the media folder and start <code>vps-media-server/server.mjs</code> with PM2 using your{" "}
-                    <code>VPS_MEDIA_TOKEN</code> secret (stored strictly on the server).
-                  </li>
-                  <li>
-                    Add the <code>/uploads/site-photos/</code> and <code>/media-api/</code> blocks from{" "}
-                    <code>vps-media-server/nginx-media.conf</code> inside{" "}
-                    <code>/etc/nginx/sites-enabled/paryatanam-bharati</code> and run{" "}
-                    <code>sudo nginx -t &amp;&amp; sudo systemctl reload nginx</code>.
-                  </li>
-                  <li>
-                    Enter <code>https://paryatanambharati.com</code> and your token above, click{" "}
-                    <strong>Connect &amp; Test VPS</strong>, then click <strong>Push All Photos to VPS</strong>.
-                  </li>
-                </ol>
+              <div className="rounded-lg border border-border bg-background p-4 space-y-4 text-[11px] leading-relaxed text-muted-foreground">
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold text-foreground">
+                      Full-App VPS Pull &amp; Deploy (paryatanambharati.com)
+                    </p>
+                    <span className="text-[11px] text-muted-foreground">
+                      Runtime media writes to Git-ignored site-media.runtime.json
+                    </span>
+                  </div>
+                  <p>
+                    If <code>git pull</code> stops on an older <code>backend/data/site-media.json</code> change, run the one-time reset command below to pull the cleaned 82-photo library, rebuild, and restart:
+                  </p>
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-3 py-2 font-mono text-[11px] text-foreground">
+                    <code className="overflow-x-auto whitespace-nowrap">
+                      git checkout -- backend/data/site-media.json &amp;&amp; git pull origin main &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; pm2 restart all
+                    </code>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 shrink-0 px-2 text-[11px]"
+                      onClick={() =>
+                        copyCommand(
+                          "unblock",
+                          "git checkout -- backend/data/site-media.json && git pull origin main && npm install && npm run build && pm2 restart all"
+                        )
+                      }
+                    >
+                      {copiedVpsCmd === "unblock" ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" /> Copy
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                  <p>
+                    For routine deployments afterward, use the conflict-free update command:
+                  </p>
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-3 py-2 font-mono text-[11px] text-foreground">
+                    <code className="overflow-x-auto whitespace-nowrap">
+                      git pull origin main &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; pm2 restart all
+                    </code>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 shrink-0 px-2 text-[11px]"
+                      onClick={() =>
+                        copyCommand(
+                          "routine",
+                          "git pull origin main && npm install && npm run build && pm2 restart all"
+                        )
+                      }
+                    >
+                      {copiedVpsCmd === "routine" ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" /> Copy
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                  <p>
+                    Set <code>VPS_MEDIA_TOKEN</code> in your VPS <code>.env</code> if you want to push photos directly from AI Studio to <code>https://paryatanambharati.com</code>, or drop your photo folder directly on <code>/drive-photos</code> on your live domain—matching photos automatically restore all 82 curated AI names and homepage slots.
+                  </p>
+                </div>
+
+                <div className="border-t border-border pt-3 space-y-2">
+                  <p className="font-semibold text-foreground">
+                    Optional Standalone Media Receiver Mode
+                  </p>
+                  <ol className="list-decimal pl-4 space-y-1">
+                    <li>
+                      Start <code>vps-media-server/server.mjs</code> with PM2 using your server-only{" "}
+                      <code>VPS_MEDIA_TOKEN</code> secret.
+                    </li>
+                    <li>
+                      Include the <code>/uploads/site-photos/</code> and <code>/media-api/</code> blocks from{" "}
+                      <code>vps-media-server/nginx-media.conf</code> in Nginx and run{" "}
+                      <code>sudo nginx -t &amp;&amp; sudo systemctl reload nginx</code>.
+                    </li>
+                    <li>
+                      Enter <code>https://paryatanambharati.com</code> and your token above, test the connection, and push photos over HTTPS.
+                    </li>
+                  </ol>
+                </div>
               </div>
             )}
           </div>

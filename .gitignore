@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+backend/data/vps-config.json
+backend/data/site-media.runtime.json
+backend/data/*.tmp

@@ -8,7 +8,8 @@ import { fetchVpsManifest, getVpsConfig } from "./vpsMedia.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.join(__dirname, "data");
 export const UPLOADS_DIR = path.join(__dirname, "uploads", "site-photos");
-export const MEDIA_STATE_FILE = path.join(DATA_DIR, "site-media.json");
+export const MEDIA_SEED_FILE = path.join(DATA_DIR, "site-media.json");
+export const MEDIA_STATE_FILE = path.join(DATA_DIR, "site-media.runtime.json");
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"]);
 
@@ -300,41 +301,122 @@ function sortPhotosByResolution(list) {
   });
 }
 
-function readRawMediaJson() {
-  ensureMediaDirs();
+function readJsonManifestFile(filePath) {
   try {
-    if (!fs.existsSync(MEDIA_STATE_FILE)) {
-      return { uploadedPhotos: [], slotAssignments: {} };
-    }
-    const raw = fs.readFileSync(MEDIA_STATE_FILE, "utf8");
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw);
     return {
+      hash: crypto.createHash("md5").update(raw).digest("hex"),
       uploadedPhotos: Array.isArray(parsed.uploadedPhotos) ? parsed.uploadedPhotos : [],
       slotAssignments:
         parsed.slotAssignments && typeof parsed.slotAssignments === "object"
           ? parsed.slotAssignments
           : {},
+      appliedSeedHash: typeof parsed.appliedSeedHash === "string" ? parsed.appliedSeedHash : null,
     };
   } catch {
-    return { uploadedPhotos: [], slotAssignments: {} };
+    return null;
   }
+}
+
+function readRawMediaJson() {
+  ensureMediaDirs();
+  const seed = readJsonManifestFile(MEDIA_SEED_FILE);
+  const runtime = readJsonManifestFile(MEDIA_STATE_FILE);
+
+  if (!runtime) {
+    return {
+      uploadedPhotos: seed?.uploadedPhotos ?? [],
+      slotAssignments: seed?.slotAssignments ?? {},
+      appliedSeedHash: seed?.hash ?? null,
+      seedChanged: Boolean(seed),
+    };
+  }
+
+  if (seed && seed.hash !== runtime.appliedSeedHash) {
+    // Seed catalog was updated via git pull: merge updated curated metadata and slots cleanly
+    const byUrl = new Map();
+    for (const photo of runtime.uploadedPhotos) {
+      if (photo?.url) byUrl.set(photo.url, photo);
+    }
+    for (const seedPhoto of seed.uploadedPhotos) {
+      if (seedPhoto?.url) {
+        const prev = byUrl.get(seedPhoto.url);
+        byUrl.set(seedPhoto.url, prev ? { ...prev, ...seedPhoto } : seedPhoto);
+      }
+    }
+    return {
+      uploadedPhotos: Array.from(byUrl.values()),
+      slotAssignments: { ...runtime.slotAssignments, ...seed.slotAssignments },
+      appliedSeedHash: seed.hash,
+      seedChanged: true,
+    };
+  }
+
+  return {
+    uploadedPhotos: runtime.uploadedPhotos,
+    slotAssignments: runtime.slotAssignments,
+    appliedSeedHash: runtime.appliedSeedHash ?? seed?.hash ?? null,
+    seedChanged: false,
+  };
 }
 
 export function writeSiteMediaState(state) {
   ensureMediaDirs();
+  const existingRuntime = readJsonManifestFile(MEDIA_STATE_FILE);
+  const seed = readJsonManifestFile(MEDIA_SEED_FILE);
+  const payload = {
+    uploadedPhotos: Array.isArray(state?.uploadedPhotos) ? state.uploadedPhotos : [],
+    slotAssignments:
+      state?.slotAssignments && typeof state.slotAssignments === "object"
+        ? state.slotAssignments
+        : {},
+    appliedSeedHash: state?.appliedSeedHash ?? existingRuntime?.appliedSeedHash ?? seed?.hash ?? undefined,
+  };
   const tmpFile = `${MEDIA_STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), "utf8");
+  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), "utf8");
   fs.renameSync(tmpFile, MEDIA_STATE_FILE);
 }
 
+function restoreSlotAssignmentsFromSeed(reconciledPhotos, slotAssignments, seed) {
+  if (!seed?.slotAssignments || typeof seed.slotAssignments !== "object") return false;
+  const byId = new Map();
+  const byUrl = new Map();
+  for (const photo of reconciledPhotos) {
+    if (photo?.id) byId.set(photo.id, photo);
+    if (photo?.url) byUrl.set(photo.url, photo);
+  }
+
+  let restored = false;
+  for (const [slotKey, seedSlot] of Object.entries(seed.slotAssignments)) {
+    if (!seedSlot || typeof seedSlot !== "object" || slotAssignments[slotKey]) continue;
+    const matched =
+      (seedSlot.uploadId && byId.get(seedSlot.uploadId)) ||
+      (seedSlot.publicUrl && byUrl.get(seedSlot.publicUrl)) ||
+      null;
+    if (matched) {
+      slotAssignments[slotKey] = {
+        ...seedSlot,
+        uploadId: matched.id,
+        publicUrl: matched.url,
+      };
+      restored = true;
+    }
+  }
+  return restored;
+}
+
 /**
- * Reconciles backend/uploads/site-photos against site-media.json:
- * - Preserves all curated/indexed records and slotAssignments
+ * Reconciles backend/uploads/site-photos against site-media.runtime.json (seeded from site-media.json):
+ * - Never writes to Git-tracked site-media.json so VPS git pulls remain conflict-free
+ * - Preserves and restores curated seed metadata & slotAssignments by filename or MD5 contentHash
  * - Recovers unindexed unique images sitting on disk with EXIF-corrected dimensions
  * - Deduplicates redundant identical files by MD5 hash without deleting protected/referenced URLs
  */
 export function reconcileSiteMediaState() {
   ensureMediaDirs();
+  const seed = readJsonManifestFile(MEDIA_SEED_FILE);
   const rawState = readRawMediaJson();
   const slotAssignments = { ...rawState.slotAssignments };
   const protectedUrls = new Set(PROTECTED_URLS);
@@ -348,6 +430,18 @@ export function reconcileSiteMediaState() {
     const fname = path.basename(photo.url);
     if (!existingByFilename.has(fname)) {
       existingByFilename.set(fname, photo);
+    }
+  }
+
+  const seedByFilename = new Map();
+  const seedByHash = new Map();
+  for (const seedPhoto of seed?.uploadedPhotos ?? []) {
+    if (seedPhoto?.url) {
+      const fname = path.basename(seedPhoto.url);
+      if (!seedByFilename.has(fname)) seedByFilename.set(fname, seedPhoto);
+    }
+    if (seedPhoto?.contentHash && !seedByHash.has(seedPhoto.contentHash)) {
+      seedByHash.set(seedPhoto.contentHash, seedPhoto);
     }
   }
 
@@ -383,6 +477,7 @@ export function reconcileSiteMediaState() {
 
     const contentHash = crypto.createHash("md5").update(buffer).digest("hex");
     const existing = existingByFilename.get(entry.filename);
+    const seedMatch = seedByFilename.get(entry.filename) || seedByHash.get(contentHash) || null;
 
     if (seenHashes.has(contentHash) && !entry.isProtected && !entry.isIndexed) {
       // Unindexed duplicate of an already-kept unique image -> remove duplicate file safely
@@ -403,18 +498,37 @@ export function reconcileSiteMediaState() {
         !existing.orientation ||
         !existing.resolutionTier;
 
+      const needsSeedMeta =
+        seedMatch &&
+        ((!existing.identifiedTitle && seedMatch.identifiedTitle) ||
+          (!existing.aiCategory && seedMatch.aiCategory) ||
+          (!existing.aiLocation && seedMatch.aiLocation) ||
+          (!existing.aiSummary && seedMatch.aiSummary) ||
+          (!existing.matchedSlotKey && seedMatch.matchedSlotKey));
+
       let updated = existing;
-      if (needsMeta) {
-        const meta = getImageMetadataFromBuffer(buffer, existing.width, existing.height);
+      if (needsMeta || needsSeedMeta) {
+        const meta = needsMeta
+          ? getImageMetadataFromBuffer(buffer, existing.width, existing.height)
+          : null;
         updated = {
           ...existing,
           contentHash,
           sizeBytes: existing.sizeBytes || buffer.length,
-          width: existing.width || meta.width,
-          height: existing.height || meta.height,
-          megapixels: existing.megapixels || meta.megapixels,
-          resolutionTier: existing.resolutionTier || meta.resolutionTier,
-          orientation: existing.orientation || meta.orientation,
+          width: existing.width || meta?.width || 0,
+          height: existing.height || meta?.height || 0,
+          megapixels: existing.megapixels || meta?.megapixels || 0,
+          resolutionTier: existing.resolutionTier || meta?.resolutionTier || "Standard",
+          orientation: existing.orientation || meta?.orientation || "landscape",
+          name:
+            !existing.identifiedTitle && seedMatch?.name
+              ? seedMatch.name
+              : existing.name,
+          identifiedTitle: existing.identifiedTitle || seedMatch?.identifiedTitle || undefined,
+          aiCategory: existing.aiCategory || seedMatch?.aiCategory || undefined,
+          aiLocation: existing.aiLocation || seedMatch?.aiLocation || undefined,
+          aiSummary: existing.aiSummary || seedMatch?.aiSummary || undefined,
+          matchedSlotKey: existing.matchedSlotKey || seedMatch?.matchedSlotKey || undefined,
         };
         changed = true;
       }
@@ -436,20 +550,27 @@ export function reconcileSiteMediaState() {
       continue;
     }
 
-    // Recover unindexed unique file on disk
+    // Recover unindexed unique file on disk (restoring curated seed metadata if contentHash matches)
     recoveredCount++;
     const ext = path.extname(entry.filename).toLowerCase() || ".jpg";
     const meta = getImageMetadataFromBuffer(buffer);
     const dateLabel = formatExifDateLabel(meta.dateTaken);
     const baseId = path.basename(entry.filename, ext);
-    const cleanTitle = dateLabel
-      ? `India Travel Moment (${dateLabel}) #${String(recoveredCount).padStart(2, "0")}${ext}`
-      : `India Travel Moment #${String(recoveredCount).padStart(2, "0")}${ext}`;
+    const cleanTitle =
+      seedMatch?.name ||
+      (dateLabel
+        ? `India Travel Moment (${dateLabel}) #${String(recoveredCount).padStart(2, "0")}${ext}`
+        : `India Travel Moment #${String(recoveredCount).padStart(2, "0")}${ext}`);
 
     const record = {
-      id: baseId,
+      id: seedMatch?.id && path.basename(seedMatch.url || "") === entry.filename ? seedMatch.id : baseId,
       contentHash,
       name: cleanTitle,
+      identifiedTitle: seedMatch?.identifiedTitle || undefined,
+      aiCategory: seedMatch?.aiCategory || undefined,
+      aiLocation: seedMatch?.aiLocation || undefined,
+      aiSummary: seedMatch?.aiSummary || undefined,
+      matchedSlotKey: seedMatch?.matchedSlotKey || undefined,
       mimeType: inferMimeFromExt(ext),
       sizeBytes: buffer.length,
       width: meta.width,
@@ -458,8 +579,8 @@ export function reconcileSiteMediaState() {
       resolutionTier: meta.resolutionTier,
       orientation: meta.orientation,
       url: `/uploads/site-photos/${entry.filename}`,
-      source: "upload",
-      createdTime: entry.mtimeIso,
+      source: seedMatch?.source || "upload",
+      createdTime: seedMatch?.createdTime || entry.mtimeIso,
     };
 
     seenHashes.set(contentHash, record);
@@ -486,13 +607,18 @@ export function reconcileSiteMediaState() {
     }
   }
 
+  if (restoreSlotAssignmentsFromSeed(reconciled, slotAssignments, seed)) {
+    changed = true;
+  }
+
   const sorted = sortPhotosByResolution(reconciled);
   const nextState = {
     uploadedPhotos: sorted,
     slotAssignments,
+    appliedSeedHash: rawState.appliedSeedHash ?? undefined,
   };
 
-  if (changed || !fs.existsSync(MEDIA_STATE_FILE)) {
+  if (changed || rawState.seedChanged || !fs.existsSync(MEDIA_STATE_FILE)) {
     writeSiteMediaState(nextState);
   }
 
@@ -541,8 +667,14 @@ export function saveUploadedSitePhoto({
   driveFileId,
   googlePhotosUrl,
   source = "upload",
+  identifiedTitle,
+  aiCategory,
+  aiLocation,
+  aiSummary,
+  matchedSlotKey,
 }) {
   const state = readSiteMediaState();
+  const seed = readJsonManifestFile(MEDIA_SEED_FILE);
 
   if (driveFileId) {
     const existingByDrive = state.uploadedPhotos.find((p) => p.driveFileId === driveFileId);
@@ -569,15 +701,41 @@ export function saveUploadedSitePhoto({
       existingByHash.googlePhotosUrl = googlePhotosUrl;
       mutated = true;
     }
+    if (identifiedTitle && existingByHash.identifiedTitle !== identifiedTitle) {
+      existingByHash.identifiedTitle = identifiedTitle;
+      if (filename) existingByHash.name = String(filename).slice(0, 180);
+      mutated = true;
+    }
+    if (aiCategory && existingByHash.aiCategory !== aiCategory) {
+      existingByHash.aiCategory = aiCategory;
+      mutated = true;
+    }
+    if (aiLocation && existingByHash.aiLocation !== aiLocation) {
+      existingByHash.aiLocation = aiLocation;
+      mutated = true;
+    }
+    if (aiSummary && existingByHash.aiSummary !== aiSummary) {
+      existingByHash.aiSummary = aiSummary;
+      mutated = true;
+    }
+    if (matchedSlotKey && existingByHash.matchedSlotKey !== matchedSlotKey) {
+      existingByHash.matchedSlotKey = matchedSlotKey;
+      mutated = true;
+    }
     if (mutated) {
       writeSiteMediaState(state);
     }
     return { photo: existingByHash, deduplicated: true };
   }
 
-  const id = crypto.randomUUID();
+  const seedMatch = seed?.uploadedPhotos?.find((p) => p.contentHash === contentHash) || null;
   const ext = sanitizeExtension(filename, mimeType);
-  const diskFilename = `${id}${ext}`;
+  const seedBasename = seedMatch?.url ? path.basename(seedMatch.url) : "";
+  const id = seedMatch?.id || crypto.randomUUID();
+  const diskFilename = seedBasename && IMAGE_EXTENSIONS.has(path.extname(seedBasename).toLowerCase())
+    ? seedBasename
+    : `${id}${ext}`;
+
   ensureMediaDirs();
   const targetPath = path.resolve(UPLOADS_DIR, diskFilename);
   if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
@@ -591,7 +749,14 @@ export function saveUploadedSitePhoto({
     contentHash,
     driveFileId: driveFileId || undefined,
     googlePhotosUrl: googlePhotosUrl || undefined,
-    name: String(filename).slice(0, 180),
+    name: String(
+      identifiedTitle ? filename : seedMatch?.name || filename
+    ).slice(0, 180),
+    identifiedTitle: identifiedTitle || seedMatch?.identifiedTitle || undefined,
+    aiCategory: aiCategory || seedMatch?.aiCategory || undefined,
+    aiLocation: aiLocation || seedMatch?.aiLocation || undefined,
+    aiSummary: aiSummary || seedMatch?.aiSummary || undefined,
+    matchedSlotKey: matchedSlotKey || seedMatch?.matchedSlotKey || undefined,
     mimeType: String(mimeType),
     sizeBytes: buffer.length,
     width: meta.width,
@@ -601,10 +766,11 @@ export function saveUploadedSitePhoto({
     orientation: meta.orientation,
     url: `/uploads/site-photos/${diskFilename}`,
     source,
-    createdTime: new Date().toISOString(),
+    createdTime: seedMatch?.createdTime || new Date().toISOString(),
   };
 
   state.uploadedPhotos = sortPhotosByResolution([photoRecord, ...state.uploadedPhotos]);
+  restoreSlotAssignmentsFromSeed(state.uploadedPhotos, state.slotAssignments, seed);
   writeSiteMediaState(state);
   return { photo: photoRecord, deduplicated: false };
 }
