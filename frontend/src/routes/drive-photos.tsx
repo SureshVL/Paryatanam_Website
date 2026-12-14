@@ -1,0 +1,778 @@
+import { useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import {
+  AlertCircle,
+  Camera,
+  CheckCircle2,
+  FolderOpen,
+  Image as ImageIcon,
+  Layers,
+  Link2,
+  LogOut,
+  Maximize2,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  Upload,
+  UserCheck,
+  Wand2,
+  X,
+} from "lucide-react";
+import { PageShell } from "@/components/site/PageShell";
+import { PageHero } from "@/components/site/PageHero";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { GoogleSignInButton } from "@/components/GoogleSignInButton";
+import { SmartImage } from "@/components/site/SmartImage";
+import {
+  useDriveMedia,
+  WEBSITE_IMAGE_SLOTS,
+  type UnifiedPhoto,
+  type WebsiteImageSlotKey,
+} from "@/lib/drive-media-context";
+import destHimalaya from "@/assets/dest-himalaya.jpg";
+import heroTemple from "@/assets/hero-temple.jpg";
+import destKerala from "@/assets/dest-kerala.jpg";
+import destLadakh from "@/assets/dest-ladakh.jpg";
+import destRajasthan from "@/assets/dest-rajasthan.jpg";
+import destVaranasi from "@/assets/dest-varanasi.jpg";
+import destGoa from "@/assets/dest-goa.jpg";
+import destTemple from "@/assets/dest-temple.jpg";
+import heritageHampi from "@/assets/heritage-hampi.jpg";
+import foodThali from "@/assets/food-thali.jpg";
+import foodChaat from "@/assets/food-chaat.jpg";
+import destFood from "@/assets/dest-food.jpg";
+import newsletterBg from "@/assets/newsletter-bg.jpg";
+
+const SLOT_FALLBACKS: Record<WebsiteImageSlotKey, string> = {
+  heroTemple,
+  destKerala,
+  destLadakh,
+  destRajasthan,
+  destVaranasi,
+  destGoa,
+  destHimalaya,
+  destTemple,
+  heritageHampi,
+  foodThali,
+  foodChaat,
+  destFood,
+  newsletterBg,
+};
+
+export const Route = { component: DrivePhotosPage };
+
+function formatFileSize(bytes: number) {
+  if (!bytes) return "";
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  return `${Math.round(bytes / 1000)} KB`;
+}
+
+function DrivePhotosPage() {
+  const {
+    googleUser,
+    needsAuth,
+    isConnecting,
+    isLoadingPhotos,
+    isUploading,
+    isSyncingWebsite,
+    driveError,
+    preferredAccountEmail,
+    setPreferredAccountEmail,
+    photos,
+    drivePhotos,
+    folders,
+    selectedFolderId,
+    setSelectedFolderId,
+    searchQuery,
+    setSearchQuery,
+    slotAssignments,
+    connectGoogleDrive,
+    disconnectGoogleDrive,
+    refreshPhotos,
+    uploadLocalPhotos,
+    importGooglePhotosLink,
+    deleteUploadedPhoto,
+    assignPhotoToSlot,
+    clearSlot,
+    clearAllSlots,
+    autoAssignBestHighResPhotos,
+  } = useDriveMedia();
+
+  const [resFilter, setResFilter] = useState<"all" | "4k" | "fullhd" | "landscape">("all");
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [shareLink, setShareLink] = useState("");
+  const [isDragging, setIsDragging] = useState(false);
+  const [lightboxPhoto, setLightboxPhoto] = useState<UnifiedPhoto | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const filteredPhotos = useMemo(() => {
+    return photos.filter((p) => {
+      if (resFilter === "4k") return p.resolutionTier === "4K+";
+      if (resFilter === "fullhd") return p.resolutionTier === "4K+" || p.resolutionTier === "Full HD";
+      if (resFilter === "landscape") return p.orientation === "landscape";
+      if (searchQuery.trim() && (p.source === "upload" || p.source === "google-photos")) {
+        return p.name.toLowerCase().includes(searchQuery.trim().toLowerCase());
+      }
+      return true;
+    });
+  }, [photos, resFilter, searchQuery]);
+
+  const assignedCount = Object.keys(slotAssignments).length;
+
+  const handleAutoReplaceAll = async () => {
+    const count = await autoAssignBestHighResPhotos();
+    setStatusMessage(
+      `Matched ${count} verified entity slot(s) cleanly. Remaining unmapped high-resolution photos stay featured in the Hero Marquee.`
+    );
+  };
+
+  const handleFilesSelected = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    setUploadError(null);
+    try {
+      const saved = await uploadLocalPhotos(files);
+      if (saved.length > 0) {
+        const unifiedSaved: UnifiedPhoto[] = saved.map((u) => ({
+          id: u.id,
+          source: "upload",
+          uploadId: u.id,
+          publicUrl: u.url,
+          name: u.name,
+          mimeType: u.mimeType,
+          sizeBytes: u.sizeBytes,
+          width: u.width,
+          height: u.height,
+          megapixels: u.megapixels,
+          resolutionTier: u.resolutionTier,
+          orientation: u.orientation,
+        }));
+        const allAvailable = [...unifiedSaved, ...photos.filter((p) => !unifiedSaved.some((s) => s.id === p.id))];
+        const count = await autoAssignBestHighResPhotos(allAvailable);
+        setStatusMessage(
+          `Uploaded ${saved.length} high-res photo(s): matched ${count} entity slot(s) and added the rest to the Hero Marquee.`
+        );
+      }
+    } catch (err: any) {
+      setUploadError(err?.message || "Failed to upload selected photos.");
+    }
+  };
+
+  const connectedEmail = googleUser?.email || "";
+  const isWrongAccount =
+    !needsAuth &&
+    preferredAccountEmail.trim() &&
+    connectedEmail &&
+    connectedEmail.toLowerCase() !== preferredAccountEmail.trim().toLowerCase();
+
+  return (
+    <PageShell>
+      <PageHero
+        eyebrow="Real Photography Studio"
+        title="High-resolution photos for Paryatanam Bharati"
+        description="Upload photos directly from your computer or Google Photos, or sign in with Google Drive to rank and display high-resolution photography across the website."
+        image={destHimalaya}
+        crumbs={[{ label: "Home", to: "/" }, { label: "Real Photos" }]}
+      />
+
+      <section className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8 space-y-10">
+        {/* Connection & Google Account Card */}
+        <div className="surface-card p-6 sm:p-8 space-y-6">
+          <div className="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
+            <div className="space-y-3 max-w-2xl">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge className="bg-emerald-50 text-emerald-700 hover:bg-emerald-50">
+                  {needsAuth ? "Google Drive Ready" : "Google Drive Connected"}
+                </Badge>
+                {photos.length > 0 && (
+                  <Badge className="bg-secondary/15 text-secondary hover:bg-secondary/15">
+                    {photos.length} High-Res Photos Ready
+                  </Badge>
+                )}
+                {assignedCount > 0 && (
+                  <Badge className="bg-royal-100 text-royal-700 hover:bg-royal-100">
+                    {assignedCount} / {WEBSITE_IMAGE_SLOTS.length} Website Slots Active
+                  </Badge>
+                )}
+              </div>
+
+              <h2 className="text-h2 text-foreground">
+                {needsAuth
+                  ? "Upload your real photos or connect Google Drive"
+                  : `Connected as ${googleUser?.displayName || connectedEmail || "Google User"}`}
+              </h2>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <label className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+                  <UserCheck className="h-3.5 w-3.5 text-primary" /> Optional Account Hint:
+                </label>
+                <Input
+                  type="email"
+                  value={preferredAccountEmail}
+                  onChange={(e) => setPreferredAccountEmail(e.target.value)}
+                  placeholder="Leave blank to pick account in popup"
+                  className="h-8 w-72 text-xs"
+                />
+                {!needsAuth && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-8 text-xs"
+                    onClick={() => connectGoogleDrive(preferredAccountEmail)}
+                    disabled={isConnecting}
+                  >
+                    Switch Google Account
+                  </Button>
+                )}
+              </div>
+
+              <div className="text-xs text-muted-foreground leading-relaxed rounded-md bg-muted/60 px-3.5 py-2.5 border border-border space-y-1.5">
+                <p>
+                  <strong>Seeing &ldquo;Error 403: access_denied&rdquo; for paryatan886@gmail.com?</strong>{" "}
+                  Your Google Cloud OAuth app is in <em>Testing</em> mode, so Google only allows the project owner account (e.g.{" "}
+                  <code className="text-[11px]">sureshforu@gmail.com</code>) unless extra emails are added as Test Users.
+                </p>
+                <p>
+                  <strong>Fastest ways to display your photos right now:</strong>{" "}
+                  (1) Drop downloaded Google Photos into the uploader below (works immediately, no verification needed),{" "}
+                  (2) share your Drive folder with your developer Google account and sign in with it, or{" "}
+                  (3) add <code className="text-[11px]">paryatan886@gmail.com</code> under{" "}
+                  <a
+                    href="https://console.cloud.google.com/auth/audience?project=gen-lang-client-0452885146"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline font-medium text-primary"
+                  >
+                    Google Cloud Console → Audience → Test users
+                  </a>.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              {needsAuth ? (
+                <GoogleSignInButton
+                  onClick={() => connectGoogleDrive(preferredAccountEmail)}
+                  disabled={isConnecting}
+                  label={
+                    isConnecting
+                      ? "Connecting..."
+                      : preferredAccountEmail.trim()
+                      ? `Connect ${preferredAccountEmail.trim()}`
+                      : "Sign in with Google"
+                  }
+                />
+              ) : (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => refreshPhotos()}
+                    disabled={isLoadingPhotos}
+                  >
+                    <RefreshCw className={`h-4 w-4 ${isLoadingPhotos ? "animate-spin" : ""}`} />
+                    Refresh Drive
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={disconnectGoogleDrive}>
+                    <LogOut className="h-4 w-4" /> Disconnect
+                  </Button>
+                </>
+              )}
+
+              {photos.length > 0 && (
+                <Button
+                  variant="hero"
+                  size="lg"
+                  onClick={handleAutoReplaceAll}
+                  disabled={isSyncingWebsite}
+                >
+                  <Wand2 className="h-4 w-4" />{" "}
+                  {isSyncingWebsite ? "Publishing to Site..." : "Replace All Website Pics"}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {isWrongAccount && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+                Signed in as <strong>{connectedEmail}</strong> instead of{" "}
+                <strong>{preferredAccountEmail}</strong>. Click Switch Account to pick{" "}
+                <strong>{preferredAccountEmail}</strong>.
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => connectGoogleDrive(preferredAccountEmail)}
+              >
+                Connect {preferredAccountEmail}
+              </Button>
+            </div>
+          )}
+
+          {!needsAuth && !isLoadingPhotos && drivePhotos.length === 0 && (
+            <div className="flex items-start gap-2.5 rounded-md border border-amber-500/30 bg-amber-50/70 px-4 py-3 text-xs text-amber-950">
+              <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                Connected to <strong>{connectedEmail}</strong>, and Google Drive has{" "}
+                <strong>0 image files</strong> right now (your photos in the screenshot are in{" "}
+                <em>Google Photos</em> rather than <em>Google Drive</em>). Drop your downloaded
+                Google Photos below or save them to Google Drive to feature them right away.
+              </span>
+            </div>
+          )}
+
+          {driveError && (
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+              {driveError}
+            </div>
+          )}
+
+          {/* Google Photos Shared Album Link Importer */}
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setUploadError(null);
+              try {
+                const imported = await importGooglePhotosLink(shareLink);
+                setShareLink("");
+                if (imported.length > 0) {
+                  const unifiedImported: UnifiedPhoto[] = imported.map((u) => ({
+                    id: u.id,
+                    source: "google-photos",
+                    uploadId: u.id,
+                    publicUrl: u.url,
+                    name: u.name,
+                    mimeType: u.mimeType,
+                    sizeBytes: u.sizeBytes,
+                    width: u.width,
+                    height: u.height,
+                    megapixels: u.megapixels,
+                    resolutionTier: u.resolutionTier,
+                    orientation: u.orientation,
+                  }));
+                  const allAvailable = [
+                    ...unifiedImported,
+                    ...photos.filter((p) => !unifiedImported.some((s) => s.id === p.id)),
+                  ];
+                  const count = await autoAssignBestHighResPhotos(allAvailable);
+                  setStatusMessage(
+                    `Imported ${imported.length} high-res photo(s) from Google Photos and updated ${count} website slots!`
+                  );
+                }
+              } catch (err: any) {
+                setUploadError(err?.message || "Failed to import Google Photos link.");
+              }
+            }}
+            className="rounded-xl border border-border bg-muted/40 p-5 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-sm font-semibold text-foreground flex items-center gap-2">
+                <Link2 className="h-4 w-4 text-primary" />
+                Import directly from Google Photos (Share Link)
+              </label>
+              <span className="text-xs text-muted-foreground">
+                In Google Photos (photos.google.com) → Select photos → Share → Create link
+              </span>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <Input
+                value={shareLink}
+                onChange={(e) => setShareLink(e.target.value)}
+                placeholder="Paste https://photos.app.goo.gl/... or https://photos.google.com/share/..."
+                className="h-10 flex-1 bg-background text-xs"
+              />
+              <Button
+                type="submit"
+                variant="hero"
+                size="default"
+                className="shrink-0"
+                disabled={isUploading || isSyncingWebsite || !shareLink.trim()}
+              >
+                {isUploading ? "Importing Google Photos..." : "Import & Apply to Site"}
+              </Button>
+            </div>
+          </form>
+
+          {/* Direct Drag-and-Drop Photo Uploader (Works immediately with downloaded Google Photos!) */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              handleFilesSelected(e.dataTransfer.files);
+            }}
+            className={`rounded-xl border-2 border-dashed p-6 text-center transition-colors ${
+              isDragging
+                ? "border-primary bg-primary/5"
+                : "border-border bg-muted/30 hover:border-primary/50"
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                handleFilesSelected(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <div className="flex flex-col items-center gap-2">
+              <span className="grid h-11 w-11 place-items-center rounded-full bg-primary/10 text-primary">
+                <Upload className="h-5 w-5" />
+              </span>
+              <p className="text-sm font-semibold text-foreground">
+                Drop your real photos here (from Google Photos or your computer)
+              </p>
+              <p className="text-xs text-muted-foreground max-w-lg">
+                Select multiple JPG, PNG, or WebP photos — we automatically rank the sharpest 4K &amp;
+                Full HD shots and publish them across the homepage so every visitor sees them.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                disabled={isUploading || isSyncingWebsite}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Upload className="h-4 w-4" />
+                {isUploading ? "Uploading & Ranking..." : "Choose Photos to Upload"}
+              </Button>
+            </div>
+          </div>
+
+          {uploadError && (
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+              {uploadError}
+            </div>
+          )}
+
+          {statusMessage && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-emerald-500/30 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+              <span className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                {statusMessage}
+              </span>
+              <Button asChild variant="outline" size="sm">
+                <Link to="/">Preview Homepage →</Link>
+              </Button>
+            </div>
+          )}
+        </div>
+
+        {/* Active Website Image Slots Overview */}
+        <div className="surface-card p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-overline text-secondary flex items-center gap-1.5">
+                <Layers className="h-3.5 w-3.5" /> Live Website Photo Mapping
+              </p>
+              <h3 className="text-h3 text-foreground mt-1">
+                Homepage &amp; Gallery Image Slots ({assignedCount} customized)
+              </h3>
+            </div>
+            {assignedCount > 0 && (
+              <Button variant="outline" size="sm" onClick={clearAllSlots}>
+                <RotateCcw className="h-3.5 w-3.5" /> Reset All to Defaults
+              </Button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {WEBSITE_IMAGE_SLOTS.map((slot) => {
+              const assigned = slotAssignments[slot.key];
+              return (
+                <div
+                  key={slot.key}
+                  className="group relative overflow-hidden rounded-lg border border-border bg-card"
+                >
+                  <div className="aspect-[16/10] w-full overflow-hidden bg-muted">
+                    <SmartImage
+                      slotKey={slot.key}
+                      fallbackSrc={SLOT_FALLBACKS[slot.key]}
+                      alt={slot.label}
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+                  <div className="p-2.5">
+                    <p className="text-xs font-semibold text-foreground truncate">{slot.label}</p>
+                    <p className="text-[11px] text-muted-foreground truncate">
+                      {assigned
+                        ? `${assigned.name}${assigned.width ? ` (${assigned.width}×${assigned.height})` : ""}`
+                        : `${slot.section} · Default`}
+                    </p>
+                  </div>
+                  {assigned && (
+                    <button
+                      type="button"
+                      onClick={() => clearSlot(slot.key)}
+                      title="Revert to default photo"
+                      className="absolute right-1.5 top-1.5 grid h-6 w-6 place-items-center rounded-full bg-black/70 text-white hover:bg-black"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* High-Resolution Photo Browser (Uploaded + Google Drive) */}
+        {(photos.length > 0 || !needsAuth) && (
+          <div className="space-y-5">
+            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) =>
+                      e.key === "Enter" && !needsAuth && refreshPhotos(selectedFolderId, searchQuery)
+                    }
+                    placeholder="Search photo filenames..."
+                    className="h-9 w-64 pl-9"
+                  />
+                </div>
+
+                {!needsAuth && (
+                  <>
+                    <div className="flex items-center gap-1.5">
+                      <FolderOpen className="h-4 w-4 text-muted-foreground" />
+                      <select
+                        value={selectedFolderId}
+                        onChange={(e) => {
+                          const nextFolder = e.target.value;
+                          setSelectedFolderId(nextFolder);
+                          refreshPhotos(nextFolder, searchQuery);
+                        }}
+                        className="h-9 rounded-md border border-input bg-background px-3 text-xs text-foreground"
+                      >
+                        <option value="all">All Drive Photos</option>
+                        {folders.map((folder) => (
+                          <option key={folder.id} value={folder.id}>
+                            Folder: {folder.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => refreshPhotos(selectedFolderId, searchQuery)}
+                    >
+                      Apply Filter
+                    </Button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { id: "all", label: `All (${photos.length})` },
+                  { id: "4k", label: "4K UHD" },
+                  { id: "fullhd", label: "Full HD+" },
+                  { id: "landscape", label: "Landscape" },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setResFilter(tab.id as any)}
+                    className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      resFilter === tab.id
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-muted text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {isLoadingPhotos ? (
+              <div className="surface-card p-12 text-center text-sm text-muted-foreground">
+                Scanning your Google Drive and ranking highest-resolution photos...
+              </div>
+            ) : filteredPhotos.length === 0 ? (
+              <div className="surface-card p-12 text-center space-y-2">
+                <ImageIcon className="h-8 w-8 text-muted-foreground mx-auto" />
+                <p className="text-sm font-medium text-foreground">
+                  No matching photos found yet.
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Upload photos above or switch Google Drive folders.
+                </p>
+              </div>
+            ) : (
+              <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+                {filteredPhotos.map((photo) => (
+                  <article
+                    key={photo.id}
+                    className="surface-card overflow-hidden flex flex-col"
+                  >
+                    <div
+                      onClick={() => setLightboxPhoto(photo)}
+                      className="group relative aspect-[16/10] cursor-pointer overflow-hidden bg-muted"
+                    >
+                      <SmartImage
+                        driveFileId={photo.driveFileId}
+                        publicUrl={photo.publicUrl}
+                        thumbnailLink={photo.thumbnailLink}
+                        fallbackSrc={heroTemple}
+                        alt={photo.name}
+                        className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
+                          photo.orientation === "portrait" ? "object-top" : "object-center"
+                        }`}
+                      />
+                      <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
+                        <Badge className="bg-black/75 text-white hover:bg-black/75">
+                          {photo.resolutionTier}
+                          {photo.megapixels > 0 ? ` · ${photo.megapixels} MP` : ""}
+                        </Badge>
+                        <Badge className="bg-white/90 text-foreground hover:bg-white/90 text-[10px]">
+                          {photo.source === "drive"
+                            ? "Drive"
+                            : photo.source === "google-photos"
+                            ? "Google Photos"
+                            : "Uploaded"}
+                        </Badge>
+                      </div>
+                      <div className="absolute right-2.5 top-2.5 flex items-center gap-1.5">
+                        {photo.uploadId && (
+                          <button
+                            type="button"
+                            aria-label="Remove uploaded photo"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteUploadedPhoto(photo.uploadId!);
+                            }}
+                            className="grid h-8 w-8 place-items-center rounded-full bg-black/65 text-white opacity-0 transition-opacity hover:bg-destructive group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Preview high-res"
+                          className="grid h-8 w-8 place-items-center rounded-full bg-black/65 text-white opacity-0 transition-opacity group-hover:opacity-100"
+                        >
+                          <Maximize2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="p-4 space-y-3 flex-1 flex flex-col justify-between">
+                      <div>
+                        <p className="text-sm font-semibold text-foreground truncate" title={photo.name}>
+                          {photo.name}
+                        </p>
+                        <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                          {photo.width > 0 && (
+                            <span>
+                              {photo.width}×{photo.height}px
+                            </span>
+                          )}
+                          {photo.sizeBytes > 0 && <span>· {formatFileSize(photo.sizeBytes)}</span>}
+                          {photo.cameraModel && (
+                            <span className="inline-flex items-center gap-1">
+                              · <Camera className="h-3 w-3" /> {photo.cameraModel}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+
+                      <div className="pt-2 border-t border-border">
+                        <label className="text-[11px] font-medium text-muted-foreground block mb-1">
+                          Use on website section:
+                        </label>
+                        <select
+                          defaultValue=""
+                          onChange={async (e) => {
+                            const slot = e.target.value as WebsiteImageSlotKey;
+                            if (slot) {
+                              e.target.value = "";
+                              await assignPhotoToSlot(slot, photo);
+                              setStatusMessage(
+                                `Published "${photo.name}" to ${
+                                  WEBSITE_IMAGE_SLOTS.find((s) => s.key === slot)?.label
+                                }.`
+                              );
+                            }
+                          }}
+                          className="w-full h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                        >
+                          <option value="" disabled>
+                            Assign to website slot...
+                          </option>
+                          {WEBSITE_IMAGE_SLOTS.map((slot) => (
+                            <option key={slot.key} value={slot.key}>
+                              {slot.label} ({slot.section})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* High-Res Lightbox Modal */}
+      {lightboxPhoto && (
+        <div
+          onClick={() => setLightboxPhoto(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-5xl w-full overflow-hidden rounded-xl bg-charcoal text-white shadow-2xl border border-white/10"
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
+              <div>
+                <p className="text-sm font-semibold">{lightboxPhoto.name}</p>
+                <p className="text-xs text-white/70">
+                  {lightboxPhoto.width}×{lightboxPhoto.height}px · {lightboxPhoto.resolutionTier} ·{" "}
+                  {formatFileSize(lightboxPhoto.sizeBytes)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLightboxPhoto(null)}
+                className="grid h-8 w-8 place-items-center rounded-full bg-white/10 hover:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="max-h-[75vh] overflow-hidden bg-black flex items-center justify-center">
+              <SmartImage
+                driveFileId={lightboxPhoto.driveFileId}
+                publicUrl={lightboxPhoto.publicUrl}
+                thumbnailLink={lightboxPhoto.thumbnailLink}
+                fallbackSrc={heroTemple}
+                alt={lightboxPhoto.name}
+                className="max-h-[75vh] w-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </PageShell>
+  );
+}

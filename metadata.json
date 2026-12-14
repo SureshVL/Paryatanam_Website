@@ -1,0 +1,6 @@
+{
+  "name": "Paryatanam Bharati - Admin Portal",
+  "description": "Administrative management portal for Paryatanam Bharati digital tourism, heritage, prasad offerings, marketplace, and wellness platforms.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
