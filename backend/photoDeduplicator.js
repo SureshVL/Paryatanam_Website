@@ -4,9 +4,11 @@ import path from "node:path";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { buildAutoSlotsFromPhotos } from "./photoIdentifier.js";
 import {
-  UPLOADS_DIR,
+  MEDIA_SEED_FILE,
+  WEB_UPLOADS_DIR,
   detectImageSignature,
   readSiteMediaState,
+  resolveLocalMediaFilePath,
   writeSiteMediaState,
 } from "./siteMedia.js";
 import {
@@ -81,9 +83,8 @@ function getGeminiClient() {
 
 async function loadRawPhotoBuffer(photo) {
   if (photo?.url?.startsWith("/uploads/site-photos/")) {
-    const fname = path.basename(photo.url);
-    const fullPath = path.resolve(UPLOADS_DIR, fname);
-    if (fullPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(fullPath)) {
+    const fullPath = resolveLocalMediaFilePath(photo.url);
+    if (fullPath && fs.existsSync(fullPath)) {
       const buffer = fs.readFileSync(fullPath);
       const mimeType = detectImageSignature(buffer) || photo.mimeType || "image/jpeg";
       return { buffer, mimeType, filePath: fullPath };
@@ -692,17 +693,44 @@ export async function removeDuplicatePhotos({ removeIds = [], slotTransfers = {}
 
   for (const target of targets) {
     if (target?.url?.startsWith("/uploads/site-photos/")) {
-      const filename = path.basename(target.url);
-      const filePath = path.resolve(UPLOADS_DIR, filename);
-      if (filePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(filePath)) {
+      const filePath = resolveLocalMediaFilePath(target.url);
+      if (filePath && fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
       }
+    }
+    const safeWebBase = String(target?.id || "").replace(/[^A-Za-z0-9_-]/g, "");
+    if (safeWebBase) {
+      const webPath = path.resolve(WEB_UPLOADS_DIR, `${safeWebBase}.webp`);
+      if (webPath.startsWith(WEB_UPLOADS_DIR + path.sep) && fs.existsSync(webPath)) {
+        try {
+          fs.unlinkSync(webPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  let seedIds = new Set();
+  try {
+    if (fs.existsSync(MEDIA_SEED_FILE)) {
+      const parsedSeed = JSON.parse(fs.readFileSync(MEDIA_SEED_FILE, "utf8"));
+      seedIds = new Set((parsedSeed.uploadedPhotos || []).map((p) => p?.id).filter(Boolean));
+    }
+  } catch {
+    // ignore seed read failure
+  }
+  const deletedSeedIds = Array.isArray(state.deletedSeedIds) ? [...state.deletedSeedIds] : [];
+  for (const target of targets) {
+    if (target?.id && seedIds.has(target.id) && !deletedSeedIds.includes(target.id)) {
+      deletedSeedIds.push(target.id);
     }
   }
 
   const nextState = {
     uploadedPhotos: remainingPhotos,
     slotAssignments: finalSlots,
+    deletedSeedIds,
   };
   writeSiteMediaState(nextState);
 

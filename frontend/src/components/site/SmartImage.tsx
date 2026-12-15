@@ -7,6 +7,8 @@ interface SmartImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   slotKey?: WebsiteImageSlotKey;
   driveFileId?: string;
   publicUrl?: string;
+  webUrl?: string;
+  preferOriginal?: boolean;
   thumbnailLink?: string;
   fallbackSrc: string;
   fallbackMode?: "src" | "hide" | "placeholder";
@@ -23,6 +25,8 @@ export function SmartImage({
   slotKey,
   driveFileId,
   publicUrl,
+  webUrl,
+  preferOriginal = false,
   thumbnailLink,
   fallbackSrc,
   fallbackMode = "src",
@@ -36,24 +40,34 @@ export function SmartImage({
   const resolvedPublicUrl = publicUrl ?? assigned?.publicUrl;
   const targetFileId = driveFileId ?? assigned?.fileId;
 
-  const matchingPhoto = targetFileId
-    ? photos.find((p) => p.driveFileId === targetFileId || p.id === targetFileId)
+  const matchingPhoto = photos.find(
+    (p) =>
+      (targetFileId && (p.driveFileId === targetFileId || p.id === targetFileId)) ||
+      (resolvedPublicUrl && p.publicUrl === resolvedPublicUrl)
+  );
+  const resolvedWebUrl = !preferOriginal
+    ? webUrl ?? assigned?.webUrl ?? matchingPhoto?.webUrl
     : undefined;
 
   const [driveUrl, setDriveUrl] = useState<string | null>(null);
+  const [webFailed, setWebFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [primaryFailed, setPrimaryFailed] = useState(false);
   const [fallbackFailed, setFallbackFailed] = useState(false);
 
   useEffect(() => {
+    setWebFailed(false);
     setRetryCount(0);
     setPrimaryFailed(false);
     setFallbackFailed(false);
-  }, [resolvedPublicUrl, driveUrl, fallbackSrc]);
+  }, [resolvedWebUrl, resolvedPublicUrl, driveUrl, fallbackSrc]);
+
+  const activeWeb = resolvedWebUrl && !webFailed ? resolvedWebUrl : null;
+  const hasActiveUrl = Boolean(activeWeb) || (Boolean(resolvedPublicUrl) && !primaryFailed);
 
   useEffect(() => {
     let active = true;
-    if ((resolvedPublicUrl && !primaryFailed) || !targetFileId || !accessToken) {
+    if (hasActiveUrl || !targetFileId || !accessToken) {
       setDriveUrl(null);
       return;
     }
@@ -71,8 +85,7 @@ export function SmartImage({
       active = false;
     };
   }, [
-    resolvedPublicUrl,
-    primaryFailed,
+    hasActiveUrl,
     targetFileId,
     accessToken,
     matchingPhoto?.mimeType,
@@ -81,11 +94,12 @@ export function SmartImage({
   ]);
 
   const activePrimary =
-    resolvedPublicUrl && !primaryFailed
+    activeWeb ||
+    (resolvedPublicUrl && !primaryFailed
       ? retryCount > 0
         ? appendRetryParam(resolvedPublicUrl, retryCount)
         : resolvedPublicUrl
-      : null;
+      : null);
 
   const activeDrive = driveUrl && !primaryFailed ? driveUrl : null;
   const isUsingFallback = !activePrimary && !activeDrive;
@@ -115,7 +129,9 @@ export function SmartImage({
       referrerPolicy="no-referrer"
       className={className}
       onError={(e) => {
-        if (!isUsingFallback && retryCount === 0 && resolvedPublicUrl) {
+        if (activeWeb) {
+          setWebFailed(true);
+        } else if (!isUsingFallback && retryCount === 0 && resolvedPublicUrl) {
           setRetryCount(1);
         } else if (!isUsingFallback) {
           setPrimaryFailed(true);

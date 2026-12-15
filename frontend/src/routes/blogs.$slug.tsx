@@ -5,9 +5,8 @@ import { ArrowLeft, ChevronRight, Clock, Heart, MapPin } from "lucide-react";
 import { PageShell } from "@/components/site/PageShell";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import heroTaj from "@/assets/hero-taj.jpg";
 import { getBlog, getBlogs, getGalleries } from "@/lib/api";
-import { resolveSiteImageUrl } from "@/lib/media-assets";
+import { handleWebpWithOriginalFallback, resolveSiteImageUrl } from "@/lib/media-assets";
 
 export const Route = { component: BlogDetails };
 
@@ -31,7 +30,7 @@ function BlogDetails() {
     queryFn: getGalleries,
   });
 
-  const coverSrc = resolveSiteImageUrl(blog?.image, "heroTaj");
+  const coverSrc = resolveSiteImageUrl(blog?.webImage || blog?.image, "heroTaj");
 
   const matchingGallery = galleries.find((g) => g.id === blog?.galleryGroup);
   const relatedBlogs = allBlogs
@@ -97,6 +96,9 @@ function BlogDetails() {
               <img
                 src={coverSrc}
                 alt={blog.title}
+                onError={(e) => {
+                  handleWebpWithOriginalFallback(e.currentTarget, blog.image, "heroTaj");
+                }}
                 className={
                   blog.orientation === "portrait"
                     ? "mx-auto max-h-[540px] w-auto object-contain"
@@ -170,11 +172,11 @@ function BlogDetails() {
                       >
                         <div className="aspect-[4/3] overflow-hidden bg-muted">
                           <img
-                            src={resolveSiteImageUrl(p.url, "heroTaj")}
+                            src={resolveSiteImageUrl(p.webUrl || p.url, "heroTaj")}
                             alt={p.title}
                             loading="lazy"
                             onError={(e) => {
-                              e.currentTarget.src = heroTaj;
+                              handleWebpWithOriginalFallback(e.currentTarget, p.url, "heroTaj");
                             }}
                             className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
                               p.orientation === "portrait" ? "object-top" : "object-center"
@@ -202,11 +204,11 @@ function BlogDetails() {
                     >
                       <div className="aspect-[4/3] overflow-hidden bg-muted">
                         <img
-                          src={resolveSiteImageUrl(rb.image, "heroTaj")}
+                          src={resolveSiteImageUrl(rb.webImage || rb.image, "heroTaj")}
                           alt={rb.title}
                           loading="lazy"
                           onError={(e) => {
-                            e.currentTarget.src = heroTaj;
+                            handleWebpWithOriginalFallback(e.currentTarget, rb.image, "heroTaj");
                           }}
                           className={`h-full w-full object-cover ${
                             rb.orientation === "portrait" ? "object-top" : "object-center"

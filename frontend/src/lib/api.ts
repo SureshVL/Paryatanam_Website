@@ -59,6 +59,7 @@ export type BlogRecord = {
   location?: string;
   read: number;
   image: string;
+  webImage?: string;
   orientation?: "landscape" | "portrait" | "square";
   featured?: boolean;
   trending?: boolean;
@@ -73,6 +74,7 @@ export type GalleryPhotoItem = {
   id: string;
   title: string;
   url: string;
+  webUrl?: string;
   orientation: "landscape" | "portrait" | "square";
   blogSlug: string;
 };
@@ -87,6 +89,7 @@ export type GalleryCollection = {
 
 export type ReviewPhoto = {
   url: string;
+  webUrl?: string;
   title: string;
   orientation?: "landscape" | "portrait" | "square";
 };

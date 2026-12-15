@@ -2,12 +2,21 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.VPS_MEDIA_PORT || 4100);
 const HOST = process.env.VPS_MEDIA_HOST || "127.0.0.1";
 const MEDIA_ROOT = path.resolve(process.env.VPS_MEDIA_DIR || "/var/www/paryatanam-media");
 const PHOTOS_DIR = path.join(MEDIA_ROOT, "site-photos");
+const WEB_DIR = path.join(PHOTOS_DIR, "web");
 const MANIFEST_FILE = path.join(MEDIA_ROOT, "site-media.json");
+const SEED_MANIFEST_FILE = path.resolve(
+  process.env.VPS_SEED_MANIFEST_FILE || path.join(__dirname, "../backend/data/site-media.json")
+);
+const SEED_WEBP_DIR = path.resolve(
+  process.env.VPS_SEED_WEBP_DIR || path.join(__dirname, "../backend/data/seed-webp")
+);
 const VPS_MEDIA_TOKEN = String(process.env.VPS_MEDIA_TOKEN || "").trim();
 const PUBLIC_BASE_URL = String(process.env.VPS_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
 
@@ -24,6 +33,7 @@ const MIME_BY_EXT = {
 
 function ensureDirs() {
   fs.mkdirSync(PHOTOS_DIR, { recursive: true });
+  fs.mkdirSync(WEB_DIR, { recursive: true });
 }
 
 function sendJson(res, status, data) {
@@ -145,21 +155,36 @@ function getDimensions(buf, fallbackW = 0, fallbackH = 0) {
   };
 }
 
-function buildPublicUrl(filename, req) {
-  const rel = `/uploads/site-photos/${filename}`;
+function buildPublicUrl(filename, req, subdir = "") {
+  const rel = subdir
+    ? `/uploads/site-photos/${subdir}/${filename}`
+    : `/uploads/site-photos/${filename}`;
   if (PUBLIC_BASE_URL) return `${PUBLIC_BASE_URL}${rel}`;
   const proto = String(req?.headers["x-forwarded-proto"] || "https").split(",")[0].trim();
   const host = String(req?.headers["x-forwarded-host"] || req?.headers.host || "").split(",")[0].trim();
   return host ? `${proto}://${host}${rel}` : rel;
 }
 
-function readRawManifest() {
-  ensureDirs();
+function getWebVariantStatus(id, fname, req) {
+  const stem = id || path.basename(fname || "", path.extname(fname || ""));
+  const safeBase = String(stem || "").replace(/[^A-Za-z0-9_-]/g, "");
+  if (!safeBase) return null;
+  const webName = `${safeBase}.webp`;
+  const webPath = path.resolve(WEB_DIR, webName);
+  if (!webPath.startsWith(WEB_DIR + path.sep) || !fs.existsSync(webPath)) return null;
+  const stat = fs.statSync(webPath);
+  if (!stat.isFile() || stat.size <= 0) return null;
+  return {
+    webUrl: buildPublicUrl(webName, req, "web"),
+    webSizeBytes: stat.size,
+    webPath,
+  };
+}
+
+function readSeedCatalog() {
   try {
-    if (!fs.existsSync(MANIFEST_FILE)) {
-      return { uploadedPhotos: [], slotAssignments: {} };
-    }
-    const parsed = JSON.parse(fs.readFileSync(MANIFEST_FILE, "utf8"));
+    if (!fs.existsSync(SEED_MANIFEST_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(SEED_MANIFEST_FILE, "utf8"));
     return {
       uploadedPhotos: Array.isArray(parsed.uploadedPhotos) ? parsed.uploadedPhotos : [],
       slotAssignments:
@@ -168,33 +193,107 @@ function readRawManifest() {
           : {},
     };
   } catch {
-    return { uploadedPhotos: [], slotAssignments: {} };
+    return null;
+  }
+}
+
+function getStemFromUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return "";
+  const fname = rawUrl.split("?")[0].split("/").pop() || "";
+  const dotIdx = fname.lastIndexOf(".");
+  return dotIdx > 0 ? fname.slice(0, dotIdx) : fname;
+}
+
+function copySeedWebpIfPresent(rawId) {
+  const safeBase = String(rawId || "").replace(/[^A-Za-z0-9_-]/g, "");
+  if (!safeBase) return false;
+  try {
+    const webName = `${safeBase}.webp`;
+    const dest = path.resolve(WEB_DIR, webName);
+    if (!dest.startsWith(WEB_DIR + path.sep)) return false;
+    if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return false;
+    if (!fs.existsSync(SEED_WEBP_DIR)) return false;
+    const src = path.resolve(SEED_WEBP_DIR, webName);
+    if (!src.startsWith(SEED_WEBP_DIR + path.sep) || !fs.existsSync(src)) return false;
+    const stat = fs.statSync(src);
+    if (!stat.isFile() || stat.size <= 0) return false;
+    ensureDirs();
+    const tmp = `${dest}.seed.${process.pid}.${Date.now()}.tmp`;
+    fs.copyFileSync(src, tmp);
+    fs.renameSync(tmp, dest);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readRawManifest() {
+  ensureDirs();
+  try {
+    if (!fs.existsSync(MANIFEST_FILE)) {
+      return { uploadedPhotos: [], slotAssignments: {}, deletedSeedIds: [] };
+    }
+    const parsed = JSON.parse(fs.readFileSync(MANIFEST_FILE, "utf8"));
+    return {
+      uploadedPhotos: Array.isArray(parsed.uploadedPhotos) ? parsed.uploadedPhotos : [],
+      slotAssignments:
+        parsed.slotAssignments && typeof parsed.slotAssignments === "object"
+          ? parsed.slotAssignments
+          : {},
+      deletedSeedIds: Array.isArray(parsed.deletedSeedIds)
+        ? parsed.deletedSeedIds.map((id) => String(id || "").trim()).filter(Boolean)
+        : [],
+    };
+  } catch {
+    return { uploadedPhotos: [], slotAssignments: {}, deletedSeedIds: [] };
   }
 }
 
 function writeManifest(state) {
   ensureDirs();
+  const payload = {
+    uploadedPhotos: Array.isArray(state?.uploadedPhotos) ? state.uploadedPhotos : [],
+    slotAssignments:
+      state?.slotAssignments && typeof state.slotAssignments === "object"
+        ? state.slotAssignments
+        : {},
+    deletedSeedIds: Array.isArray(state?.deletedSeedIds) ? state.deletedSeedIds : [],
+  };
   const tmpFile = `${MANIFEST_FILE}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), "utf8");
+  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), "utf8");
   fs.renameSync(tmpFile, MANIFEST_FILE);
 }
 
 function reconcileManifest(req) {
   ensureDirs();
   const raw = readRawManifest();
+  const seed = readSeedCatalog();
+  const deletedSeedIds = Array.isArray(raw.deletedSeedIds) ? [...raw.deletedSeedIds] : [];
+  const deletedSet = new Set(deletedSeedIds);
+
   const byFile = new Map();
+  const byId = new Map();
   for (const photo of raw.uploadedPhotos) {
-    if (!photo?.url) continue;
-    const fname = path.basename(photo.url);
+    if (photo?.id && !byId.has(photo.id)) byId.set(photo.id, photo);
+    if (!photo?.url || photo.isWebpSeedOnly || photo.url.includes("/uploads/site-photos/web/")) continue;
+    const fname = path.basename(photo.url.split("?")[0]);
     if (!byFile.has(fname)) byFile.set(fname, photo);
   }
 
   const diskFiles = fs
     .readdirSync(PHOTOS_DIR)
-    .filter((f) => !f.startsWith(".") && IMAGE_EXTENSIONS.has(path.extname(f).toLowerCase()));
+    .filter((f) => {
+      if (f.startsWith(".") || !IMAGE_EXTENSIONS.has(path.extname(f).toLowerCase())) return false;
+      try {
+        return fs.statSync(path.join(PHOTOS_DIR, f)).isFile();
+      } catch {
+        return false;
+      }
+    });
 
   let changed = false;
   const seenHashes = new Map();
+  const seenIds = new Set();
   const photos = [];
 
   for (const fname of diskFiles) {
@@ -203,17 +302,35 @@ function reconcileManifest(req) {
     const buffer = fs.readFileSync(fullPath);
     if (!buffer.length) continue;
     const contentHash = crypto.createHash("md5").update(buffer).digest("hex");
-    const existing = byFile.get(fname);
+    const stem = path.basename(fname, path.extname(fname));
+    const existing = byFile.get(fname) || byId.get(stem) || null;
+
+    copySeedWebpIfPresent(existing?.id || stem);
+    const webStatus = getWebVariantStatus(existing?.id, fname, req);
 
     if (existing) {
       if (!seenHashes.has(contentHash)) {
         const normalized = {
           ...existing,
-          contentHash: existing.contentHash || contentHash,
+          contentHash: existing.isWebpSeedOnly ? contentHash : existing.contentHash || contentHash,
+          isWebpSeedOnly: undefined,
+          seedOriginalHash: undefined,
+          seedOriginalBytes: undefined,
+          sizeBytes: existing.isWebpSeedOnly ? buffer.length : existing.sizeBytes || buffer.length,
           url: buildPublicUrl(fname, req),
+          webUrl: webStatus ? webStatus.webUrl : undefined,
+          webSizeBytes: webStatus ? webStatus.webSizeBytes : undefined,
         };
-        if (normalized.url !== existing.url) changed = true;
+        if (
+          existing.isWebpSeedOnly ||
+          normalized.url !== existing.url ||
+          normalized.webUrl !== existing.webUrl ||
+          normalized.webSizeBytes !== existing.webSizeBytes
+        ) {
+          changed = true;
+        }
         seenHashes.set(contentHash, normalized);
+        seenIds.add(normalized.id);
         photos.push(normalized);
       }
       continue;
@@ -222,20 +339,80 @@ function reconcileManifest(req) {
     const ext = path.extname(fname).toLowerCase() || ".jpg";
     const meta = getDimensions(buffer);
     const stat = fs.statSync(fullPath);
+    const recordId = stem;
+    copySeedWebpIfPresent(recordId);
+    const recWebStatus = getWebVariantStatus(recordId, fname, req);
     const record = {
-      id: path.basename(fname, ext),
+      id: recordId,
       contentHash,
       name: fname,
       mimeType: MIME_BY_EXT[ext] || "image/jpeg",
       sizeBytes: buffer.length,
       ...meta,
       url: buildPublicUrl(fname, req),
+      webUrl: recWebStatus ? recWebStatus.webUrl : undefined,
+      webSizeBytes: recWebStatus ? recWebStatus.webSizeBytes : undefined,
       source: "upload",
       createdTime: stat.mtime.toISOString(),
     };
     seenHashes.set(contentHash, record);
+    seenIds.add(record.id);
     photos.push(record);
     changed = true;
+  }
+
+  for (const seedPhoto of seed?.uploadedPhotos ?? []) {
+    if (!seedPhoto?.id || seenIds.has(seedPhoto.id) || deletedSet.has(seedPhoto.id)) continue;
+    if (copySeedWebpIfPresent(seedPhoto.id)) changed = true;
+    const webStatus = getWebVariantStatus(seedPhoto.id, "", req);
+    if (!webStatus) continue;
+
+    const existingWeb = byId.get(seedPhoto.id);
+    let webHash =
+      existingWeb?.isWebpSeedOnly &&
+      existingWeb?.webSizeBytes === webStatus.webSizeBytes &&
+      existingWeb?.contentHash
+        ? existingWeb.contentHash
+        : null;
+    if (!webHash) {
+      webHash = crypto.createHash("md5").update(fs.readFileSync(webStatus.webPath)).digest("hex");
+    }
+
+    const webRecord = {
+      id: seedPhoto.id,
+      contentHash: webHash,
+      seedOriginalHash: seedPhoto.contentHash || existingWeb?.seedOriginalHash || undefined,
+      seedOriginalBytes: seedPhoto.sizeBytes || existingWeb?.seedOriginalBytes || undefined,
+      isWebpSeedOnly: true,
+      name: seedPhoto.name || existingWeb?.name,
+      identifiedTitle: existingWeb?.identifiedTitle || seedPhoto.identifiedTitle || undefined,
+      aiCategory: existingWeb?.aiCategory || seedPhoto.aiCategory || undefined,
+      aiLocation: existingWeb?.aiLocation || seedPhoto.aiLocation || undefined,
+      aiSummary: existingWeb?.aiSummary || seedPhoto.aiSummary || undefined,
+      matchedSlotKey: existingWeb?.matchedSlotKey || seedPhoto.matchedSlotKey || undefined,
+      mimeType: "image/webp",
+      sizeBytes: webStatus.webSizeBytes,
+      width: existingWeb?.width || seedPhoto.width || 0,
+      height: existingWeb?.height || seedPhoto.height || 0,
+      megapixels: existingWeb?.megapixels || seedPhoto.megapixels || 0,
+      resolutionTier: existingWeb?.resolutionTier || seedPhoto.resolutionTier || "Standard",
+      orientation: existingWeb?.orientation || seedPhoto.orientation || "landscape",
+      url: webStatus.webUrl,
+      webUrl: webStatus.webUrl,
+      webSizeBytes: webStatus.webSizeBytes,
+      source: existingWeb?.source || seedPhoto.source || "upload",
+      createdTime: existingWeb?.createdTime || seedPhoto.createdTime || new Date().toISOString(),
+    };
+    if (
+      !existingWeb ||
+      !existingWeb.isWebpSeedOnly ||
+      existingWeb.url !== webRecord.url ||
+      existingWeb.webSizeBytes !== webRecord.webSizeBytes
+    ) {
+      changed = true;
+    }
+    seenIds.add(webRecord.id);
+    photos.push(webRecord);
   }
 
   photos.sort((a, b) => {
@@ -245,26 +422,57 @@ function reconcileManifest(req) {
 
   if (photos.length !== raw.uploadedPhotos.length) changed = true;
 
-  const liveFiles = new Set(diskFiles);
+  const photosById = new Map(photos.map((p) => [p.id, p]));
+  const photosByStem = new Map(photos.map((p) => [getStemFromUrl(p.url), p]));
   const slotAssignments = { ...raw.slotAssignments };
   for (const [key, assigned] of Object.entries(slotAssignments)) {
     const pubUrl = assigned?.publicUrl;
     if (typeof pubUrl === "string" && pubUrl.includes("/uploads/site-photos/")) {
-      const fname = path.basename(pubUrl);
-      if (!liveFiles.has(fname)) {
+      const stem = getStemFromUrl(pubUrl);
+      const matched =
+        (assigned?.uploadId && photosById.get(assigned.uploadId)) ||
+        (stem && photosByStem.get(stem)) ||
+        null;
+      if (!matched) {
         delete slotAssignments[key];
         changed = true;
-      } else {
-        const canonical = buildPublicUrl(fname, req);
-        if (assigned.publicUrl !== canonical) {
-          slotAssignments[key] = { ...assigned, publicUrl: canonical };
-          changed = true;
-        }
+      } else if (
+        assigned.publicUrl !== matched.url ||
+        assigned.webUrl !== (matched.webUrl || undefined) ||
+        assigned.uploadId !== matched.id
+      ) {
+        slotAssignments[key] = {
+          ...assigned,
+          uploadId: matched.id,
+          publicUrl: matched.url,
+          webUrl: matched.webUrl || undefined,
+        };
+        changed = true;
       }
     }
   }
 
-  const nextState = { uploadedPhotos: photos, slotAssignments };
+  if (seed?.slotAssignments) {
+    for (const [key, seedSlot] of Object.entries(seed.slotAssignments)) {
+      if (!seedSlot || slotAssignments[key]) continue;
+      const stem = getStemFromUrl(seedSlot.publicUrl);
+      const matched =
+        (seedSlot.uploadId && photosById.get(seedSlot.uploadId)) ||
+        (stem && photosByStem.get(stem)) ||
+        null;
+      if (matched) {
+        slotAssignments[key] = {
+          ...seedSlot,
+          uploadId: matched.id,
+          publicUrl: matched.url,
+          webUrl: matched.webUrl || undefined,
+        };
+        changed = true;
+      }
+    }
+  }
+
+  const nextState = { uploadedPhotos: photos, slotAssignments, deletedSeedIds };
   if (changed || !fs.existsSync(MANIFEST_FILE)) {
     writeManifest(nextState);
   }
@@ -301,12 +509,19 @@ const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = parsedUrl.pathname;
 
-    // Serve static images cleanly if Nginx passes /uploads/site-photos/ through
+    // Serve static images cleanly if Nginx passes /uploads/site-photos/ (including /web/*.webp) through
     if (req.method === "GET" && pathname.startsWith("/uploads/site-photos/")) {
       const rawName = decodeURIComponent(pathname.slice("/uploads/site-photos/".length));
-      const safeName = path.basename(rawName);
-      const targetPath = path.resolve(PHOTOS_DIR, safeName);
-      if (!safeName || !targetPath.startsWith(PHOTOS_DIR + path.sep) || !fs.existsSync(targetPath)) {
+      const isWebSubdir = rawName.startsWith("web/");
+      const baseDir = isWebSubdir ? WEB_DIR : PHOTOS_DIR;
+      const safeName = path.basename(isWebSubdir ? rawName.slice("web/".length) : rawName);
+      const targetPath = path.resolve(baseDir, safeName);
+      if (
+        !safeName ||
+        !targetPath.startsWith(baseDir + path.sep) ||
+        !fs.existsSync(targetPath) ||
+        !fs.statSync(targetPath).isFile()
+      ) {
         res.writeHead(404);
         res.end("Not found");
         return;
@@ -530,6 +745,20 @@ const server = http.createServer(async (req, res) => {
           fs.unlinkSync(filePath);
         }
       }
+      const safeWebBase = String(target?.id || targetId || "").replace(/[^A-Za-z0-9_-]/g, "");
+      if (safeWebBase) {
+        const webPath = path.resolve(WEB_DIR, `${safeWebBase}.webp`);
+        if (webPath.startsWith(WEB_DIR + path.sep) && fs.existsSync(webPath)) {
+          fs.unlinkSync(webPath);
+        }
+      }
+      const seed = readSeedCatalog();
+      const seedIds = new Set((seed?.uploadedPhotos ?? []).map((p) => p?.id).filter(Boolean));
+      const deletedSeedIds = Array.isArray(state.deletedSeedIds) ? [...state.deletedSeedIds] : [];
+      if (seedIds.has(targetId) && !deletedSeedIds.includes(targetId)) {
+        deletedSeedIds.push(targetId);
+      }
+      state.deletedSeedIds = deletedSeedIds;
       state.uploadedPhotos = state.uploadedPhotos.filter((p) => p.id !== targetId);
       for (const [slotKey, assigned] of Object.entries(state.slotAssignments)) {
         if (assigned?.uploadId === targetId) {

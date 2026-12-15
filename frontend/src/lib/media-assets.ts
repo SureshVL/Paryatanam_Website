@@ -43,3 +43,21 @@ export function resolveSiteImageUrl(value?: string, fallbackKey = "heroTaj"): st
   }
   return defaultAsset;
 }
+
+export function handleWebpWithOriginalFallback(
+  imgEl: HTMLImageElement,
+  originalValue?: string,
+  fallbackKey = "heroTaj"
+) {
+  const originalSrc = originalValue ? resolveSiteImageUrl(originalValue, fallbackKey) : "";
+  if (originalSrc && imgEl.dataset.fallbackOrigTried !== "1" && imgEl.src !== originalSrc) {
+    imgEl.dataset.fallbackOrigTried = "1";
+    imgEl.src = originalSrc;
+    return;
+  }
+  const bundledFallback = BUNDLED_IMAGE_MAP[fallbackKey] ?? heroTaj;
+  if (imgEl.dataset.fallbackStockTried !== "1") {
+    imgEl.dataset.fallbackStockTried = "1";
+    imgEl.src = bundledFallback;
+  }
+}

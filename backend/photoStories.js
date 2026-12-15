@@ -982,30 +982,55 @@ function fallbackKeyForCategory(groupOrCat, idx = 0) {
   return "heroTaj";
 }
 
-function buildLiveMediaLookup(uploadedPhotos = []) {
-  const liveUrls = new Set();
-  const byBasename = new Map();
-  for (const p of uploadedPhotos) {
-    if (!p?.url) continue;
-    liveUrls.add(p.url);
-    const fname = String(p.url).split("?")[0].split("/").pop();
-    if (fname && !byBasename.has(fname)) {
-      byBasename.set(fname, p.url);
-    }
-  }
-  return { liveUrls, byBasename };
+function extractUrlStem(url) {
+  if (typeof url !== "string" || !url) return "";
+  const fname = url.split("?")[0].split("/").pop() || "";
+  const dotIdx = fname.lastIndexOf(".");
+  return dotIdx > 0 ? fname.slice(0, dotIdx) : fname;
 }
 
-function findMatchingLiveUrl(url, lookup) {
+function buildLiveMediaLookup(uploadedPhotos = []) {
+  const byUrl = new Map();
+  const byBasename = new Map();
+  const byStem = new Map();
+  const byId = new Map();
+  for (const p of uploadedPhotos) {
+    if (!p?.url) continue;
+    byUrl.set(p.url, p);
+    if (p.id && !byId.has(p.id)) {
+      byId.set(p.id, p);
+    }
+    const fname = String(p.url).split("?")[0].split("/").pop();
+    if (fname && !byBasename.has(fname)) {
+      byBasename.set(fname, p);
+    }
+    const stem = extractUrlStem(p.url);
+    if (stem && !byStem.has(stem)) {
+      byStem.set(stem, p);
+    }
+  }
+  return { byUrl, byBasename, byStem, byId };
+}
+
+function findMatchingLivePhoto(url, lookup) {
   if (!url) return null;
-  if (lookup.liveUrls.has(url)) return url;
+  if (lookup.byUrl.has(url)) return lookup.byUrl.get(url);
   if (url.startsWith("/uploads/site-photos/")) {
     const fname = url.split("?")[0].split("/").pop();
     if (fname && lookup.byBasename.has(fname)) {
       return lookup.byBasename.get(fname);
     }
+    const stem = extractUrlStem(url);
+    if (stem) {
+      if (lookup.byId.has(stem)) return lookup.byId.get(stem);
+      if (lookup.byStem.has(stem)) return lookup.byStem.get(stem);
+    }
   }
   return null;
+}
+
+function findMatchingLiveUrl(url, lookup) {
+  return findMatchingLivePhoto(url, lookup)?.url || null;
 }
 
 const STORY_AUTHORS = [
@@ -1034,12 +1059,13 @@ export function buildDynamicBlogs(uploadedPhotos = []) {
 
   // Keep curated stories ONLY when their real image file is live on disk/VPS
   for (const b of PHOTO_BLOGS) {
-    const liveUrl = findMatchingLiveUrl(b.image, lookup);
-    if (liveUrl && !usedUrls.has(liveUrl)) {
-      usedUrls.add(liveUrl);
+    const livePhoto = findMatchingLivePhoto(b.image, lookup);
+    if (livePhoto?.url && !usedUrls.has(livePhoto.url)) {
+      usedUrls.add(livePhoto.url);
       dynamicBlogs.push({
         ...b,
-        image: liveUrl,
+        image: livePhoto.url,
+        webImage: livePhoto.webUrl || undefined,
       });
     }
   }
@@ -1075,6 +1101,7 @@ export function buildDynamicBlogs(uploadedPhotos = []) {
       location: region.location,
       read: 2,
       image: photo.url,
+      webImage: photo.webUrl || undefined,
       orientation: photo.orientation || "landscape",
       featured: false,
       trending: false,
@@ -1175,13 +1202,14 @@ export function buildDynamicGalleries(uploadedPhotos = []) {
     const target = byId.get(g.id);
     if (!target) continue;
     for (const p of g.photos) {
-      const liveUrl = findMatchingLiveUrl(p.url, lookup);
-      if (liveUrl && !seenUrls.has(liveUrl)) {
-        seenUrls.add(liveUrl);
+      const livePhoto = findMatchingLivePhoto(p.url, lookup);
+      if (livePhoto?.url && !seenUrls.has(livePhoto.url)) {
+        seenUrls.add(livePhoto.url);
         target.photos.push({
           ...p,
-          url: liveUrl,
-          blogSlug: blogSlugByUrl.get(liveUrl) || p.blogSlug,
+          url: livePhoto.url,
+          webUrl: livePhoto.webUrl || undefined,
+          blogSlug: blogSlugByUrl.get(livePhoto.url) || p.blogSlug,
         });
       }
     }
@@ -1200,6 +1228,7 @@ export function buildDynamicGalleries(uploadedPhotos = []) {
       id: photo.id,
       title: cleanTitle,
       url: photo.url,
+      webUrl: photo.webUrl || undefined,
       orientation: photo.orientation || "landscape",
       blogSlug: blogSlugByUrl.get(photo.url) || slugifyPhotoTitle(cleanTitle, photo.id),
     });
@@ -1256,15 +1285,20 @@ export function buildDynamicReviews(reviewsList = PHOTO_TESTIMONIES, uploadedPho
   return reviewsList.map((rev) => {
     const existingPhotos = Array.isArray(rev.photos) ? rev.photos : [];
     const updatedPhotos = existingPhotos.map((p) => {
-      const exactLive = findMatchingLiveUrl(p.url, lookup);
-      if (exactLive) {
-        usedReviewUrls.add(exactLive);
-        return { ...p, url: exactLive };
+      const exactLivePhoto = findMatchingLivePhoto(p.url, lookup);
+      if (exactLivePhoto?.url) {
+        usedReviewUrls.add(exactLivePhoto.url);
+        return {
+          ...p,
+          url: exactLivePhoto.url,
+          webUrl: exactLivePhoto.webUrl || undefined,
+        };
       }
       const matchedReal = pickRealPhotoForTarget(rev.target);
       if (!matchedReal) return p;
       return {
         url: matchedReal.url,
+        webUrl: matchedReal.webUrl || undefined,
         title: matchedReal.identifiedTitle || stripPhotoExt(matchedReal.name),
         orientation: matchedReal.orientation || "landscape",
       };

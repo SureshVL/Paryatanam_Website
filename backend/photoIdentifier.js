@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import {
-  UPLOADS_DIR,
   detectImageSignature,
   readSiteMediaState,
+  resolveLocalMediaFilePath,
   writeSiteMediaState,
 } from "./siteMedia.js";
 import {
@@ -164,9 +164,8 @@ function downscaleForVision(buffer, mimeType) {
 async function loadPhotoBuffer(photo) {
   let raw = null;
   if (photo?.url?.startsWith("/uploads/site-photos/")) {
-    const fname = path.basename(photo.url);
-    const fullPath = path.resolve(UPLOADS_DIR, fname);
-    if (fullPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(fullPath)) {
+    const fullPath = resolveLocalMediaFilePath(photo.url);
+    if (fullPath && fs.existsSync(fullPath)) {
       const buffer = fs.readFileSync(fullPath);
       const mimeType = detectImageSignature(buffer) || photo.mimeType || "image/jpeg";
       raw = { buffer, mimeType };
@@ -300,6 +299,7 @@ export function buildAutoSlotsFromPhotos(photos = [], existingSlots = {}) {
         uploadId: best.id,
         driveFileId: best.driveFileId,
         publicUrl: best.url,
+        webUrl: best.webUrl || undefined,
         name: best.identifiedTitle || best.name,
         width: best.width || 0,
         height: best.height || 0,

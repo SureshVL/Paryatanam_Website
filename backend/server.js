@@ -18,12 +18,16 @@ import {
   UPLOADS_DIR,
   deleteSiteMediaUpload,
   detectImageSignature,
+  ensureAllWebpVariants,
   ensureMediaDirs,
   findExistingMediaHashes,
   getActiveSiteMediaState,
   getMediaDiagnostics,
+  optimizePhotoWebp,
   readSiteMediaState,
+  resolveLocalMediaFilePath,
   saveUploadedSitePhoto,
+  scheduleBackgroundWebpOptimization,
   updateSiteMediaSlots,
   writeSiteMediaState,
 } from "./siteMedia.js";
@@ -76,14 +80,20 @@ function requireVpsMediaToken(req, res, next) {
 function toLocalUploadUrlIfMatching(rawUrl) {
   if (typeof rawUrl !== "string") return rawUrl;
   const trimmed = rawUrl.trim();
-  if (trimmed.startsWith("/uploads/site-photos/")) {
-    return `/uploads/site-photos/${path.basename(trimmed)}`;
-  }
+  const extractRel = (pathname) => {
+    if (!pathname.startsWith("/uploads/site-photos/")) return null;
+    const rest = pathname.slice("/uploads/site-photos/".length);
+    if (rest.startsWith("web/")) {
+      return `/uploads/site-photos/web/${path.basename(rest.slice("web/".length))}`;
+    }
+    return `/uploads/site-photos/${path.basename(rest)}`;
+  };
+  const direct = extractRel(trimmed);
+  if (direct) return direct;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.pathname.startsWith("/uploads/site-photos/")) {
-      return `/uploads/site-photos/${path.basename(parsed.pathname)}`;
-    }
+    const fromParsed = extractRel(parsed.pathname);
+    if (fromParsed) return fromParsed;
   } catch {
     // keep external URLs as-is
   }
@@ -331,6 +341,7 @@ export function registerApiRoutes(app) {
   console.log(
     `[AI Studio] Media library ready: ${initialMedia.uploadedPhotos.length} unique photo(s) indexed.`
   );
+  scheduleBackgroundWebpOptimization(1500);
 
   app.post("/api/auth/login", async (req, res) => {
     try {
@@ -555,6 +566,32 @@ export function registerApiRoutes(app) {
     }
   });
 
+  app.post("/api/site-media/optimize-webp", async (req, res) => {
+    try {
+      const force = Boolean(req.body?.force);
+      const result = await ensureAllWebpVariants({ force, maxConcurrency: 2 });
+      const activeState = await getActiveSiteMediaState({ bypassCache: true });
+      const needsIdentificationCount = (activeState.uploadedPhotos || []).filter(
+        needsPhotoIdentification
+      ).length;
+      res.json({
+        totalCandidates: result.totalCandidates,
+        generatedCount: result.generatedCount,
+        skippedCount: result.skippedCount,
+        failedCount: result.failedCount,
+        savedBytes: result.savedBytes,
+        completedAt: result.completedAt,
+        diagnostics: getMediaDiagnostics(activeState),
+        state: {
+          ...activeState,
+          needsIdentificationCount,
+        },
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
   app.post("/api/site-media/check-existing", async (req, res) => {
     try {
       const hashes = Array.isArray(req.body?.hashes) ? req.body.hashes.slice(0, 500) : [];
@@ -756,7 +793,8 @@ export function registerApiRoutes(app) {
         source,
       });
 
-      res.status(deduplicated ? 200 : 201).json(photo);
+      const opt = await optimizePhotoWebp(photo, { inputBuffer: buffer }).catch(() => null);
+      res.status(deduplicated ? 200 : 201).json(opt?.photo || photo);
     } catch (error) {
       handleError(res, error);
     }
@@ -820,7 +858,8 @@ export function registerApiRoutes(app) {
         source,
       });
 
-      res.status(deduplicated ? 200 : 201).json(photo);
+      const opt = await optimizePhotoWebp(photo, { inputBuffer: assembled.buffer }).catch(() => null);
+      res.status(deduplicated ? 200 : 201).json(opt?.photo || photo);
     } catch (error) {
       handleError(res, error);
     }
@@ -888,8 +927,8 @@ export function registerApiRoutes(app) {
       for (const localPhoto of localState.uploadedPhotos) {
         if (!localPhoto?.url?.startsWith("/uploads/site-photos/")) continue;
         const fname = path.basename(localPhoto.url);
-        const fullPath = path.resolve(UPLOADS_DIR, fname);
-        if (!fullPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(fullPath)) continue;
+        const fullPath = resolveLocalMediaFilePath(localPhoto.url);
+        if (!fullPath || !fs.existsSync(fullPath)) continue;
 
         const buffer = fs.readFileSync(fullPath);
         const mime = detectImageSignature(buffer) || localPhoto.mimeType || "image/jpeg";
@@ -1092,7 +1131,8 @@ export function registerApiRoutes(app) {
             googlePhotosUrl: item.baseUrl,
             source: "google-photos",
           });
-          imported.push(photo);
+          const opt = await optimizePhotoWebp(photo, { inputBuffer: buffer }).catch(() => null);
+          imported.push(opt?.photo || photo);
         }
       }
 
@@ -1136,7 +1176,7 @@ export function registerApiRoutes(app) {
     }
   });
 
-  app.post("/media-api/upload", requireVpsMediaToken, (req, res) => {
+  app.post("/media-api/upload", requireVpsMediaToken, async (req, res) => {
     try {
       const {
         filename = "photo.jpg",
@@ -1189,13 +1229,14 @@ export function registerApiRoutes(app) {
         matchedSlotKey,
       });
 
-      res.status(deduplicated ? 200 : 201).json({ photo, deduplicated });
+      const opt = await optimizePhotoWebp(photo, { inputBuffer: buffer }).catch(() => null);
+      res.status(deduplicated ? 200 : 201).json({ photo: opt?.photo || photo, deduplicated });
     } catch (error) {
       handleError(res, error);
     }
   });
 
-  app.post("/media-api/upload-chunk", requireVpsMediaToken, (req, res) => {
+  app.post("/media-api/upload-chunk", requireVpsMediaToken, async (req, res) => {
     try {
       const assembled = assembleChunkUpload(req.body ?? {});
       if (assembled.errorStatus) {
@@ -1242,7 +1283,8 @@ export function registerApiRoutes(app) {
         matchedSlotKey,
       });
 
-      res.status(deduplicated ? 200 : 201).json({ photo, deduplicated });
+      const opt = await optimizePhotoWebp(photo, { inputBuffer: assembled.buffer }).catch(() => null);
+      res.status(deduplicated ? 200 : 201).json({ photo: opt?.photo || photo, deduplicated });
     } catch (error) {
       handleError(res, error);
     }

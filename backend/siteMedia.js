@@ -1,12 +1,17 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import sharp from "sharp";
 import { PHOTO_BLOGS, PHOTO_GALLERIES, PHOTO_TESTIMONIES } from "./photoStories.js";
 import { fetchVpsManifest, getVpsConfig } from "./vpsMedia.js";
 
+const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.join(__dirname, "data");
+export const SEED_WEBP_DIR = path.join(DATA_DIR, "seed-webp");
 export const MEDIA_SEED_FILE = path.join(DATA_DIR, "site-media.json");
 
 const DEFAULT_EXTERNAL_MEDIA_DIR = "/var/www/paryatanam-media";
@@ -22,7 +27,11 @@ export const MEDIA_RUNTIME_DIR = resolvedExternalRoot || DATA_DIR;
 export const UPLOADS_DIR = resolvedExternalRoot
   ? path.join(resolvedExternalRoot, "site-photos")
   : path.join(__dirname, "uploads", "site-photos");
+export const WEB_UPLOADS_DIR = path.join(UPLOADS_DIR, "web");
 export const MEDIA_STATE_FILE = path.join(MEDIA_RUNTIME_DIR, "site-media.runtime.json");
+
+const WEBP_MAX_DIMENSION = 1600;
+const WEBP_QUALITY = 82;
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"]);
 
@@ -36,6 +45,25 @@ export function ensureMediaDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(MEDIA_RUNTIME_DIR, { recursive: true });
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  fs.mkdirSync(WEB_UPLOADS_DIR, { recursive: true });
+}
+
+export function resolveLocalMediaFilePath(photoUrl) {
+  if (typeof photoUrl !== "string") return null;
+  const clean = photoUrl.split("?")[0].trim();
+  if (!clean.startsWith("/uploads/site-photos/")) return null;
+  const rel = clean.slice("/uploads/site-photos/".length);
+  if (!rel) return null;
+  if (rel.startsWith("web/")) {
+    const safeName = path.basename(rel.slice("web/".length));
+    if (!safeName) return null;
+    const resolved = path.resolve(WEB_UPLOADS_DIR, safeName);
+    return resolved.startsWith(WEB_UPLOADS_DIR + path.sep) ? resolved : null;
+  }
+  const safeName = path.basename(rel);
+  if (!safeName) return null;
+  const resolved = path.resolve(UPLOADS_DIR, safeName);
+  return resolved.startsWith(UPLOADS_DIR + path.sep) ? resolved : null;
 }
 
 export function sanitizeExtension(filename, mimeType) {
@@ -315,6 +343,13 @@ function sortPhotosByResolution(list) {
   });
 }
 
+function getUrlStem(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return "";
+  const clean = rawUrl.split("?")[0];
+  const base = path.basename(clean);
+  return path.basename(base, path.extname(base));
+}
+
 function readJsonManifestFile(filePath) {
   try {
     if (!fs.existsSync(filePath)) return null;
@@ -327,6 +362,9 @@ function readJsonManifestFile(filePath) {
         parsed.slotAssignments && typeof parsed.slotAssignments === "object"
           ? parsed.slotAssignments
           : {},
+      deletedSeedIds: Array.isArray(parsed.deletedSeedIds)
+        ? parsed.deletedSeedIds.map((id) => String(id || "").trim()).filter(Boolean)
+        : [],
       appliedSeedHash: typeof parsed.appliedSeedHash === "string" ? parsed.appliedSeedHash : null,
     };
   } catch {
@@ -343,26 +381,55 @@ function readRawMediaJson() {
     return {
       uploadedPhotos: seed?.uploadedPhotos ?? [],
       slotAssignments: seed?.slotAssignments ?? {},
+      deletedSeedIds: [],
       appliedSeedHash: seed?.hash ?? null,
       seedChanged: Boolean(seed),
     };
   }
 
+  const deletedSet = new Set(runtime.deletedSeedIds || []);
+
   if (seed && seed.hash !== runtime.appliedSeedHash) {
     // Seed catalog was updated via git pull: merge updated curated metadata and slots cleanly
+    const byId = new Map();
     const byUrl = new Map();
     for (const photo of runtime.uploadedPhotos) {
+      if (photo?.id) byId.set(photo.id, photo);
       if (photo?.url) byUrl.set(photo.url, photo);
     }
     for (const seedPhoto of seed.uploadedPhotos) {
-      if (seedPhoto?.url) {
-        const prev = byUrl.get(seedPhoto.url);
-        byUrl.set(seedPhoto.url, prev ? { ...prev, ...seedPhoto } : seedPhoto);
+      if (!seedPhoto?.url || (seedPhoto.id && deletedSet.has(seedPhoto.id))) continue;
+      const prev =
+        (seedPhoto.id && byId.get(seedPhoto.id)) ||
+        byUrl.get(seedPhoto.url) ||
+        null;
+      if (prev?.isWebpSeedOnly) {
+        const mergedWeb = {
+          ...prev,
+          name: seedPhoto.name || prev.name,
+          identifiedTitle: seedPhoto.identifiedTitle || prev.identifiedTitle,
+          aiCategory: seedPhoto.aiCategory || prev.aiCategory,
+          aiLocation: seedPhoto.aiLocation || prev.aiLocation,
+          aiSummary: seedPhoto.aiSummary || prev.aiSummary,
+          matchedSlotKey: seedPhoto.matchedSlotKey || prev.matchedSlotKey,
+          seedOriginalHash: seedPhoto.contentHash || prev.seedOriginalHash,
+          seedOriginalBytes: seedPhoto.sizeBytes || prev.seedOriginalBytes,
+        };
+        byId.set(mergedWeb.id, mergedWeb);
+        byUrl.set(mergedWeb.url, mergedWeb);
+      } else if (prev) {
+        const merged = { ...prev, ...seedPhoto };
+        if (merged.id) byId.set(merged.id, merged);
+        byUrl.set(merged.url, merged);
+      } else {
+        if (seedPhoto.id) byId.set(seedPhoto.id, seedPhoto);
+        byUrl.set(seedPhoto.url, seedPhoto);
       }
     }
     return {
       uploadedPhotos: Array.from(byUrl.values()),
       slotAssignments: { ...runtime.slotAssignments, ...seed.slotAssignments },
+      deletedSeedIds: runtime.deletedSeedIds,
       appliedSeedHash: seed.hash,
       seedChanged: true,
     };
@@ -371,6 +438,7 @@ function readRawMediaJson() {
   return {
     uploadedPhotos: runtime.uploadedPhotos,
     slotAssignments: runtime.slotAssignments,
+    deletedSeedIds: runtime.deletedSeedIds,
     appliedSeedHash: runtime.appliedSeedHash ?? seed?.hash ?? null,
     seedChanged: false,
   };
@@ -380,12 +448,16 @@ export function writeSiteMediaState(state) {
   ensureMediaDirs();
   const existingRuntime = readJsonManifestFile(MEDIA_STATE_FILE);
   const seed = readJsonManifestFile(MEDIA_SEED_FILE);
+  const deletedSeedIds = Array.isArray(state?.deletedSeedIds)
+    ? Array.from(new Set(state.deletedSeedIds.map((id) => String(id || "").trim()).filter(Boolean)))
+    : existingRuntime?.deletedSeedIds ?? [];
   const payload = {
     uploadedPhotos: Array.isArray(state?.uploadedPhotos) ? state.uploadedPhotos : [],
     slotAssignments:
       state?.slotAssignments && typeof state.slotAssignments === "object"
         ? state.slotAssignments
         : {},
+    deletedSeedIds,
     appliedSeedHash: state?.appliedSeedHash ?? existingRuntime?.appliedSeedHash ?? seed?.hash ?? undefined,
   };
   const tmpFile = `${MEDIA_STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
@@ -393,27 +465,98 @@ export function writeSiteMediaState(state) {
   fs.renameSync(tmpFile, MEDIA_STATE_FILE);
 }
 
+function getWebVariantMeta(photoOrId, fallbackUrl) {
+  const urlStr = typeof photoOrId === "string" ? fallbackUrl : photoOrId?.url || fallbackUrl;
+  const rawId = typeof photoOrId === "string" ? photoOrId : photoOrId?.id;
+  const urlStem = urlStr
+    ? path.basename(String(urlStr).split("?")[0], path.extname(String(urlStr).split("?")[0]))
+    : "";
+  const safeBase = String(rawId || urlStem || "").replace(/[^A-Za-z0-9_-]/g, "");
+  if (!safeBase) return null;
+  const webFilename = `${safeBase}.webp`;
+  const webPath = path.resolve(WEB_UPLOADS_DIR, webFilename);
+  if (!webPath.startsWith(WEB_UPLOADS_DIR + path.sep)) return null;
+  return {
+    safeBase,
+    webFilename,
+    webPath,
+    webUrl: `/uploads/site-photos/web/${webFilename}`,
+  };
+}
+
+function getExistingWebVariantInfo(photo) {
+  const meta = getWebVariantMeta(photo);
+  if (!meta) return null;
+  try {
+    if (!fs.existsSync(meta.webPath)) return null;
+    const stat = fs.statSync(meta.webPath);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    return {
+      webUrl: meta.webUrl,
+      webSizeBytes: stat.size,
+      webPath: meta.webPath,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function copySeedWebpIfPresent(photoOrId) {
+  const meta = getWebVariantMeta(photoOrId);
+  if (!meta) return false;
+  try {
+    if (fs.existsSync(meta.webPath)) {
+      const existingStat = fs.statSync(meta.webPath);
+      if (existingStat.isFile() && existingStat.size > 0) return false;
+    }
+    if (!fs.existsSync(SEED_WEBP_DIR)) return false;
+    const seedPath = path.resolve(SEED_WEBP_DIR, meta.webFilename);
+    if (!seedPath.startsWith(SEED_WEBP_DIR + path.sep) || !fs.existsSync(seedPath)) {
+      return false;
+    }
+    const seedStat = fs.statSync(seedPath);
+    if (!seedStat.isFile() || seedStat.size <= 0) return false;
+
+    ensureMediaDirs();
+    if (!meta.webPath.startsWith(WEB_UPLOADS_DIR + path.sep)) return false;
+    const tmpFile = `${meta.webPath}.seed.${process.pid}.${Date.now()}.tmp`;
+    fs.copyFileSync(seedPath, tmpFile);
+    fs.renameSync(tmpFile, meta.webPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function restoreSlotAssignmentsFromSeed(reconciledPhotos, slotAssignments, seed) {
   if (!seed?.slotAssignments || typeof seed.slotAssignments !== "object") return false;
   const byId = new Map();
   const byUrl = new Map();
+  const byStem = new Map();
   for (const photo of reconciledPhotos) {
     if (photo?.id) byId.set(photo.id, photo);
-    if (photo?.url) byUrl.set(photo.url, photo);
+    if (photo?.url) {
+      byUrl.set(photo.url, photo);
+      const stem = getUrlStem(photo.url);
+      if (stem && !byStem.has(stem)) byStem.set(stem, photo);
+    }
   }
 
   let restored = false;
   for (const [slotKey, seedSlot] of Object.entries(seed.slotAssignments)) {
     if (!seedSlot || typeof seedSlot !== "object" || slotAssignments[slotKey]) continue;
+    const stem = seedSlot.publicUrl ? getUrlStem(seedSlot.publicUrl) : "";
     const matched =
       (seedSlot.uploadId && byId.get(seedSlot.uploadId)) ||
       (seedSlot.publicUrl && byUrl.get(seedSlot.publicUrl)) ||
+      (stem && byStem.get(stem)) ||
       null;
     if (matched) {
       slotAssignments[slotKey] = {
         ...seedSlot,
         uploadId: matched.id,
         publicUrl: matched.url,
+        webUrl: matched.webUrl || undefined,
       };
       restored = true;
     }
@@ -422,28 +565,43 @@ function restoreSlotAssignmentsFromSeed(reconciledPhotos, slotAssignments, seed)
 }
 
 /**
- * Reconciles backend/uploads/site-photos against site-media.runtime.json (seeded from site-media.json):
+ * Reconciles UPLOADS_DIR & WEB_UPLOADS_DIR against site-media.runtime.json (seeded from site-media.json):
+ * - Auto-copies missing pre-compressed 1600px WebP seed cards from backend/data/seed-webp/ into persistent storage
  * - Never writes to Git-tracked site-media.json so VPS git pulls remain conflict-free
- * - Preserves and restores curated seed metadata & slotAssignments by filename or MD5 contentHash
+ * - Preserves and restores curated seed metadata & slotAssignments by filename, ID, or MD5 contentHash
+ * - Upgrades WebP-seeded records seamlessly in place if 4K originals are uploaded later
  * - Recovers unindexed unique images sitting on disk with EXIF-corrected dimensions
- * - Deduplicates redundant identical files by MD5 hash without deleting protected/referenced URLs
  */
 export function reconcileSiteMediaState() {
   ensureMediaDirs();
   const seed = readJsonManifestFile(MEDIA_SEED_FILE);
   const rawState = readRawMediaJson();
   const slotAssignments = { ...rawState.slotAssignments };
+  const deletedSeedIds = Array.isArray(rawState.deletedSeedIds) ? [...rawState.deletedSeedIds] : [];
+  const deletedSeedIdSet = new Set(deletedSeedIds);
+
   const protectedUrls = new Set(PROTECTED_URLS);
+  const protectedStems = new Set(Array.from(PROTECTED_URLS, (u) => getUrlStem(u)).filter(Boolean));
   for (const assigned of Object.values(slotAssignments)) {
-    if (assigned?.publicUrl) protectedUrls.add(assigned.publicUrl);
+    if (assigned?.publicUrl) {
+      protectedUrls.add(assigned.publicUrl);
+      const stem = getUrlStem(assigned.publicUrl);
+      if (stem) protectedStems.add(stem);
+    }
   }
 
   const existingByFilename = new Map();
+  const existingById = new Map();
   for (const photo of rawState.uploadedPhotos) {
+    if (photo?.id && !existingById.has(photo.id)) {
+      existingById.set(photo.id, photo);
+    }
     if (!photo?.url) continue;
     const fname = path.basename(photo.url);
-    if (!existingByFilename.has(fname)) {
-      existingByFilename.set(fname, photo);
+    if (!photo.isWebpSeedOnly && !photo.url.startsWith("/uploads/site-photos/web/")) {
+      if (!existingByFilename.has(fname)) {
+        existingByFilename.set(fname, photo);
+      }
     }
   }
 
@@ -465,14 +623,24 @@ export function reconcileSiteMediaState() {
     .map((filename) => {
       const fullPath = path.join(UPLOADS_DIR, filename);
       const stat = fs.statSync(fullPath);
+      const stem = path.basename(filename, path.extname(filename));
       return {
         filename,
+        stem,
         fullPath,
         mtimeMs: stat.mtimeMs,
         mtimeIso: stat.mtime.toISOString(),
         isIndexed: existingByFilename.has(filename),
-        isProtected: protectedUrls.has(`/uploads/site-photos/${filename}`),
+        isProtected:
+          protectedUrls.has(`/uploads/site-photos/${filename}`) || protectedStems.has(stem),
       };
+    })
+    .filter((entry) => {
+      try {
+        return fs.statSync(entry.fullPath).isFile();
+      } catch {
+        return false;
+      }
     })
     .sort((a, b) => {
       if (a.isIndexed !== b.isIndexed) return a.isIndexed ? -1 : 1;
@@ -482,6 +650,7 @@ export function reconcileSiteMediaState() {
 
   let changed = false;
   const seenHashes = new Map();
+  const seenIds = new Set();
   const reconciled = [];
   let recoveredCount = 0;
 
@@ -490,8 +659,13 @@ export function reconcileSiteMediaState() {
     if (!buffer.length) continue;
 
     const contentHash = crypto.createHash("md5").update(buffer).digest("hex");
-    const existing = existingByFilename.get(entry.filename);
+    const ext = path.extname(entry.filename).toLowerCase() || ".jpg";
     const seedMatch = seedByFilename.get(entry.filename) || seedByHash.get(contentHash) || null;
+    const existing =
+      existingByFilename.get(entry.filename) ||
+      (seedMatch?.id ? existingById.get(seedMatch.id) : null) ||
+      existingById.get(entry.stem) ||
+      null;
 
     if (seenHashes.has(contentHash) && !entry.isProtected && !entry.isIndexed) {
       // Unindexed duplicate of an already-kept unique image -> remove duplicate file safely
@@ -505,7 +679,17 @@ export function reconcileSiteMediaState() {
     }
 
     if (existing) {
+      const expectedUrl = `/uploads/site-photos/${entry.filename}`;
+      const wasSeedOnly = Boolean(existing.isWebpSeedOnly || existing.url !== expectedUrl);
+
+      // Copy matching prebuilt WebP from Git seed if not yet present on disk
+      let webInfo = getExistingWebVariantInfo({ id: existing.id, url: expectedUrl });
+      if (!webInfo && copySeedWebpIfPresent({ id: existing.id, url: expectedUrl })) {
+        webInfo = getExistingWebVariantInfo({ id: existing.id, url: expectedUrl });
+      }
+
       const needsMeta =
+        wasSeedOnly ||
         !existing.contentHash ||
         !existing.width ||
         !existing.height ||
@@ -520,20 +704,32 @@ export function reconcileSiteMediaState() {
           (!existing.aiSummary && seedMatch.aiSummary) ||
           (!existing.matchedSlotKey && seedMatch.matchedSlotKey));
 
+      const needsWebSync = webInfo
+        ? existing.webUrl !== webInfo.webUrl || existing.webSizeBytes !== webInfo.webSizeBytes
+        : Boolean(
+            (existing.webUrl && existing.webUrl.startsWith("/uploads/site-photos/web/")) ||
+              existing.webSizeBytes
+          );
+
       let updated = existing;
-      if (needsMeta || needsSeedMeta) {
+      if (needsMeta || needsSeedMeta || needsWebSync) {
         const meta = needsMeta
           ? getImageMetadataFromBuffer(buffer, existing.width, existing.height)
           : null;
         updated = {
           ...existing,
           contentHash,
-          sizeBytes: existing.sizeBytes || buffer.length,
-          width: existing.width || meta?.width || 0,
-          height: existing.height || meta?.height || 0,
-          megapixels: existing.megapixels || meta?.megapixels || 0,
-          resolutionTier: existing.resolutionTier || meta?.resolutionTier || "Standard",
-          orientation: existing.orientation || meta?.orientation || "landscape",
+          mimeType: wasSeedOnly ? inferMimeFromExt(ext) : existing.mimeType || inferMimeFromExt(ext),
+          sizeBytes: wasSeedOnly ? buffer.length : existing.sizeBytes || buffer.length,
+          width: meta?.width || existing.width || 0,
+          height: meta?.height || existing.height || 0,
+          megapixels: meta?.megapixels || existing.megapixels || 0,
+          resolutionTier: meta?.resolutionTier || existing.resolutionTier || "Standard",
+          orientation: meta?.orientation || existing.orientation || "landscape",
+          url: expectedUrl,
+          isWebpSeedOnly: undefined,
+          seedOriginalHash: undefined,
+          seedOriginalBytes: undefined,
           name:
             !existing.identifiedTitle && seedMatch?.name
               ? seedMatch.name
@@ -543,14 +739,18 @@ export function reconcileSiteMediaState() {
           aiLocation: existing.aiLocation || seedMatch?.aiLocation || undefined,
           aiSummary: existing.aiSummary || seedMatch?.aiSummary || undefined,
           matchedSlotKey: existing.matchedSlotKey || seedMatch?.matchedSlotKey || undefined,
+          webUrl: webInfo ? webInfo.webUrl : undefined,
+          webSizeBytes: webInfo ? webInfo.webSizeBytes : undefined,
         };
         changed = true;
       }
 
       if (!seenHashes.has(contentHash)) {
         seenHashes.set(contentHash, updated);
+        seenIds.add(updated.id);
         reconciled.push(updated);
       } else if (entry.isProtected) {
+        seenIds.add(updated.id);
         reconciled.push(updated);
       } else {
         // Duplicate of a protected/earlier indexed entry; keep state clean by preferring earlier record
@@ -566,18 +766,24 @@ export function reconcileSiteMediaState() {
 
     // Recover unindexed unique file on disk (restoring curated seed metadata if contentHash matches)
     recoveredCount++;
-    const ext = path.extname(entry.filename).toLowerCase() || ".jpg";
     const meta = getImageMetadataFromBuffer(buffer);
     const dateLabel = formatExifDateLabel(meta.dateTaken);
-    const baseId = path.basename(entry.filename, ext);
+    const baseId = entry.stem;
     const cleanTitle =
       seedMatch?.name ||
       (dateLabel
         ? `India Travel Moment (${dateLabel}) #${String(recoveredCount).padStart(2, "0")}${ext}`
         : `India Travel Moment #${String(recoveredCount).padStart(2, "0")}${ext}`);
+    const resolvedId =
+      seedMatch?.id && path.basename(seedMatch.url || "") === entry.filename ? seedMatch.id : baseId;
+    const recoveredUrl = `/uploads/site-photos/${entry.filename}`;
+    let webInfo = getExistingWebVariantInfo({ id: resolvedId, url: recoveredUrl });
+    if (!webInfo && copySeedWebpIfPresent({ id: resolvedId, url: recoveredUrl })) {
+      webInfo = getExistingWebVariantInfo({ id: resolvedId, url: recoveredUrl });
+    }
 
     const record = {
-      id: seedMatch?.id && path.basename(seedMatch.url || "") === entry.filename ? seedMatch.id : baseId,
+      id: resolvedId,
       contentHash,
       name: cleanTitle,
       identifiedTitle: seedMatch?.identifiedTitle || undefined,
@@ -592,14 +798,95 @@ export function reconcileSiteMediaState() {
       megapixels: meta.megapixels,
       resolutionTier: meta.resolutionTier,
       orientation: meta.orientation,
-      url: `/uploads/site-photos/${entry.filename}`,
+      url: recoveredUrl,
+      webUrl: webInfo ? webInfo.webUrl : undefined,
+      webSizeBytes: webInfo ? webInfo.webSizeBytes : undefined,
       source: seedMatch?.source || "upload",
       createdTime: seedMatch?.createdTime || entry.mtimeIso,
     };
 
     seenHashes.set(contentHash, record);
+    seenIds.add(record.id);
     reconciled.push(record);
     changed = true;
+  }
+
+  // Hydrate missing curated photos from Git-tracked WebP seeds (without duplicating 4K originals or resurrecting deleted IDs)
+  for (const seedPhoto of seed?.uploadedPhotos ?? []) {
+    if (!seedPhoto?.id) continue;
+    if (seenIds.has(seedPhoto.id) || deletedSeedIdSet.has(seedPhoto.id)) continue;
+    if (seedPhoto.contentHash && seenHashes.has(seedPhoto.contentHash)) continue;
+
+    let webInfo = getExistingWebVariantInfo({ id: seedPhoto.id });
+    if (!webInfo) {
+      const copied = copySeedWebpIfPresent({ id: seedPhoto.id });
+      if (copied) {
+        webInfo = getExistingWebVariantInfo({ id: seedPhoto.id });
+        changed = true;
+      }
+    }
+    if (!webInfo) continue;
+
+    const existingWeb = existingById.get(seedPhoto.id);
+    let webHash =
+      existingWeb?.isWebpSeedOnly &&
+      existingWeb?.webSizeBytes === webInfo.webSizeBytes &&
+      existingWeb?.contentHash
+        ? existingWeb.contentHash
+        : null;
+    if (!webHash) {
+      try {
+        webHash = crypto.createHash("md5").update(fs.readFileSync(webInfo.webPath)).digest("hex");
+      } catch {
+        webHash = crypto.createHash("md5").update(seedPhoto.id).digest("hex");
+      }
+    }
+
+    const webRecord = {
+      id: seedPhoto.id,
+      contentHash: webHash,
+      seedOriginalHash: seedPhoto.contentHash || existingWeb?.seedOriginalHash || undefined,
+      seedOriginalBytes: seedPhoto.sizeBytes || existingWeb?.seedOriginalBytes || undefined,
+      isWebpSeedOnly: true,
+      driveFileId: existingWeb?.driveFileId || seedPhoto.driveFileId || undefined,
+      googlePhotosUrl: existingWeb?.googlePhotosUrl || seedPhoto.googlePhotosUrl || undefined,
+      name:
+        existingWeb?.identifiedTitle && existingWeb?.name
+          ? existingWeb.name
+          : seedPhoto.name,
+      identifiedTitle: existingWeb?.identifiedTitle || seedPhoto.identifiedTitle || undefined,
+      aiCategory: existingWeb?.aiCategory || seedPhoto.aiCategory || undefined,
+      aiLocation: existingWeb?.aiLocation || seedPhoto.aiLocation || undefined,
+      aiSummary: existingWeb?.aiSummary || seedPhoto.aiSummary || undefined,
+      matchedSlotKey: existingWeb?.matchedSlotKey || seedPhoto.matchedSlotKey || undefined,
+      mimeType: "image/webp",
+      sizeBytes: webInfo.webSizeBytes,
+      width: existingWeb?.width || seedPhoto.width || 0,
+      height: existingWeb?.height || seedPhoto.height || 0,
+      megapixels: existingWeb?.megapixels || seedPhoto.megapixels || 0,
+      resolutionTier: existingWeb?.resolutionTier || seedPhoto.resolutionTier || "Standard",
+      orientation: existingWeb?.orientation || seedPhoto.orientation || "landscape",
+      url: webInfo.webUrl,
+      webUrl: webInfo.webUrl,
+      webSizeBytes: webInfo.webSizeBytes,
+      source: existingWeb?.source || seedPhoto.source || "upload",
+      createdTime: existingWeb?.createdTime || seedPhoto.createdTime || new Date().toISOString(),
+    };
+
+    if (
+      !existingWeb ||
+      !existingWeb.isWebpSeedOnly ||
+      existingWeb.url !== webRecord.url ||
+      existingWeb.webUrl !== webRecord.webUrl ||
+      existingWeb.webSizeBytes !== webRecord.webSizeBytes ||
+      existingWeb.contentHash !== webRecord.contentHash ||
+      existingWeb.seedOriginalHash !== webRecord.seedOriginalHash
+    ) {
+      changed = true;
+    }
+
+    seenIds.add(webRecord.id);
+    reconciled.push(webRecord);
   }
 
   // Detect any indexed items whose backing file vanished
@@ -607,17 +894,47 @@ export function reconcileSiteMediaState() {
     changed = true;
   }
 
-  // Prune stale slotAssignments referencing missing local /uploads/site-photos/ files
-  const liveUploadUrls = new Set(reconciled.map((p) => p.url));
+  // Prune stale slotAssignments referencing missing local /uploads/site-photos/ files & migrate/sync webUrl
+  const photosById = new Map(reconciled.map((p) => [p.id, p]));
+  const photosByUrl = new Map(reconciled.map((p) => [p.url, p]));
+  const photosByStem = new Map();
+  for (const photo of reconciled) {
+    const stem = getUrlStem(photo.url);
+    if (stem && !photosByStem.has(stem)) photosByStem.set(stem, photo);
+  }
+
   for (const [slotKey, assigned] of Object.entries(slotAssignments)) {
     const pubUrl = assigned?.publicUrl;
-    if (
-      typeof pubUrl === "string" &&
-      pubUrl.startsWith("/uploads/site-photos/") &&
-      !liveUploadUrls.has(pubUrl)
-    ) {
+    const stem = pubUrl ? getUrlStem(pubUrl) : "";
+    const matched =
+      (assigned?.uploadId && photosById.get(assigned.uploadId)) ||
+      (pubUrl && photosByUrl.get(pubUrl)) ||
+      (typeof pubUrl === "string" && pubUrl.startsWith("/uploads/site-photos/") && stem
+        ? photosByStem.get(stem)
+        : null) ||
+      null;
+
+    if (typeof pubUrl === "string" && pubUrl.startsWith("/uploads/site-photos/") && !matched) {
       delete slotAssignments[slotKey];
       changed = true;
+      continue;
+    }
+
+    if (matched) {
+      const nextWebUrl = matched.webUrl || undefined;
+      if (
+        assigned.publicUrl !== matched.url ||
+        assigned.uploadId !== matched.id ||
+        assigned.webUrl !== nextWebUrl
+      ) {
+        slotAssignments[slotKey] = {
+          ...assigned,
+          uploadId: matched.id,
+          publicUrl: matched.url,
+          webUrl: nextWebUrl,
+        };
+        changed = true;
+      }
     }
   }
 
@@ -629,6 +946,7 @@ export function reconcileSiteMediaState() {
   const nextState = {
     uploadedPhotos: sorted,
     slotAssignments,
+    deletedSeedIds,
     appliedSeedHash: rawState.appliedSeedHash ?? undefined,
   };
 
@@ -755,13 +1073,29 @@ export function saveUploadedSitePhoto({
     return { photo: existingByHash, deduplicated: true };
   }
 
-  const seedMatch = seed?.uploadedPhotos?.find((p) => p.contentHash === contentHash) || null;
+  const seedMatch =
+    seed?.uploadedPhotos?.find(
+      (p) =>
+        p.contentHash === contentHash ||
+        (cleanOriginalHash && p.contentHash === cleanOriginalHash)
+    ) || null;
+  const webpSeedUpgradeTarget =
+    state.uploadedPhotos.find(
+      (p) =>
+        p.isWebpSeedOnly &&
+        ((seedMatch && p.id === seedMatch.id) ||
+          (p.seedOriginalHash &&
+            (p.seedOriginalHash === contentHash ||
+              (cleanOriginalHash && p.seedOriginalHash === cleanOriginalHash))))
+    ) || null;
+
   const ext = sanitizeExtension(filename, mimeType);
   const seedBasename = seedMatch?.url ? path.basename(seedMatch.url) : "";
-  const id = seedMatch?.id || crypto.randomUUID();
-  const diskFilename = seedBasename && IMAGE_EXTENSIONS.has(path.extname(seedBasename).toLowerCase())
-    ? seedBasename
-    : `${id}${ext}`;
+  const id = webpSeedUpgradeTarget?.id || seedMatch?.id || crypto.randomUUID();
+  const diskFilename =
+    seedBasename && IMAGE_EXTENSIONS.has(path.extname(seedBasename).toLowerCase())
+      ? seedBasename
+      : `${id}${ext}`;
 
   ensureMediaDirs();
   const targetPath = path.resolve(UPLOADS_DIR, diskFilename);
@@ -771,20 +1105,23 @@ export function saveUploadedSitePhoto({
   fs.writeFileSync(targetPath, buffer);
 
   const meta = getImageMetadataFromBuffer(buffer, width, height);
+  const existingWeb = getExistingWebVariantInfo({ id, url: `/uploads/site-photos/${diskFilename}` });
   const photoRecord = {
     id,
     contentHash,
     originalHash: cleanOriginalHash,
-    driveFileId: driveFileId || undefined,
-    googlePhotosUrl: googlePhotosUrl || undefined,
+    driveFileId: driveFileId || webpSeedUpgradeTarget?.driveFileId || undefined,
+    googlePhotosUrl: googlePhotosUrl || webpSeedUpgradeTarget?.googlePhotosUrl || undefined,
     name: String(
-      identifiedTitle ? filename : seedMatch?.name || filename
+      identifiedTitle ? filename : seedMatch?.name || webpSeedUpgradeTarget?.name || filename
     ).slice(0, 180),
-    identifiedTitle: identifiedTitle || seedMatch?.identifiedTitle || undefined,
-    aiCategory: aiCategory || seedMatch?.aiCategory || undefined,
-    aiLocation: aiLocation || seedMatch?.aiLocation || undefined,
-    aiSummary: aiSummary || seedMatch?.aiSummary || undefined,
-    matchedSlotKey: matchedSlotKey || seedMatch?.matchedSlotKey || undefined,
+    identifiedTitle:
+      identifiedTitle || seedMatch?.identifiedTitle || webpSeedUpgradeTarget?.identifiedTitle || undefined,
+    aiCategory: aiCategory || seedMatch?.aiCategory || webpSeedUpgradeTarget?.aiCategory || undefined,
+    aiLocation: aiLocation || seedMatch?.aiLocation || webpSeedUpgradeTarget?.aiLocation || undefined,
+    aiSummary: aiSummary || seedMatch?.aiSummary || webpSeedUpgradeTarget?.aiSummary || undefined,
+    matchedSlotKey:
+      matchedSlotKey || seedMatch?.matchedSlotKey || webpSeedUpgradeTarget?.matchedSlotKey || undefined,
     mimeType: String(mimeType),
     sizeBytes: buffer.length,
     width: meta.width,
@@ -793,14 +1130,343 @@ export function saveUploadedSitePhoto({
     resolutionTier: meta.resolutionTier,
     orientation: meta.orientation,
     url: `/uploads/site-photos/${diskFilename}`,
+    webUrl: existingWeb ? existingWeb.webUrl : undefined,
+    webSizeBytes: existingWeb ? existingWeb.webSizeBytes : undefined,
     source,
-    createdTime: seedMatch?.createdTime || new Date().toISOString(),
+    createdTime: seedMatch?.createdTime || webpSeedUpgradeTarget?.createdTime || new Date().toISOString(),
   };
 
-  state.uploadedPhotos = sortPhotosByResolution([photoRecord, ...state.uploadedPhotos]);
+  if (Array.isArray(state.deletedSeedIds)) {
+    state.deletedSeedIds = state.deletedSeedIds.filter((deletedId) => deletedId !== id);
+  }
+  for (const [slotKey, assigned] of Object.entries(state.slotAssignments || {})) {
+    if (!assigned) continue;
+    const assignedStem = assigned.publicUrl ? getUrlStem(assigned.publicUrl) : "";
+    if (assigned.uploadId === id || assignedStem === id) {
+      state.slotAssignments[slotKey] = {
+        ...assigned,
+        uploadId: id,
+        publicUrl: photoRecord.url,
+        webUrl: existingWeb ? existingWeb.webUrl : assigned.webUrl,
+      };
+    }
+  }
+
+  state.uploadedPhotos = sortPhotosByResolution([
+    photoRecord,
+    ...state.uploadedPhotos.filter((p) => p.id !== id),
+  ]);
   restoreSlotAssignmentsFromSeed(state.uploadedPhotos, state.slotAssignments, seed);
   writeSiteMediaState(state);
   return { photo: photoRecord, deduplicated: false };
+}
+
+let stateWriteQueue = Promise.resolve();
+function enqueueStateUpdate(updater) {
+  stateWriteQueue = stateWriteQueue
+    .catch(() => {})
+    .then(async () => updater());
+  return stateWriteQueue;
+}
+
+async function encodeWebpBuffer(inputBuffer, sourceFilePath = null) {
+  if (!detectImageSignature(inputBuffer)) {
+    throw new Error("Invalid image signature; skipping WebP generation");
+  }
+  try {
+    return await sharp(inputBuffer, { failOn: "none" })
+      .rotate()
+      .resize({
+        width: WEBP_MAX_DIMENSION,
+        height: WEBP_MAX_DIMENSION,
+        fit: "inside",
+        withoutEnlargement: true,
+      })
+      .webp({ quality: WEBP_QUALITY, effort: 4 })
+      .toBuffer();
+  } catch (sharpErr) {
+    if (
+      sourceFilePath &&
+      sourceFilePath.startsWith(UPLOADS_DIR + path.sep) &&
+      fs.existsSync(sourceFilePath)
+    ) {
+      const tmpOut = path.resolve(
+        WEB_UPLOADS_DIR,
+        `fallback.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.webp`
+      );
+      if (tmpOut.startsWith(WEB_UPLOADS_DIR + path.sep)) {
+        try {
+          await execFileAsync("convert", [
+            `${sourceFilePath}[0]`,
+            "-auto-orient",
+            "-resize",
+            `${WEBP_MAX_DIMENSION}x${WEBP_MAX_DIMENSION}>`,
+            "-quality",
+            String(WEBP_QUALITY),
+            tmpOut,
+          ]);
+          const outBuf = fs.readFileSync(tmpOut);
+          fs.unlinkSync(tmpOut);
+          if (outBuf.length > 0) return outBuf;
+        } catch {
+          try {
+            if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+    }
+    throw sharpErr;
+  }
+}
+
+function writeWebpAtomic(webPath, webpBuffer) {
+  ensureMediaDirs();
+  if (!webPath.startsWith(WEB_UPLOADS_DIR + path.sep)) {
+    throw new Error("Invalid WebP output path");
+  }
+  const tmpFile = `${webPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpFile, webpBuffer);
+  fs.renameSync(tmpFile, webPath);
+}
+
+export async function optimizePhotoWebp(photoOrId, { force = false, inputBuffer = null } = {}) {
+  ensureMediaDirs();
+  const targetId = typeof photoOrId === "string" ? photoOrId : photoOrId?.id;
+  const initialState = readSiteMediaState();
+  const target =
+    (targetId && initialState.uploadedPhotos.find((p) => p.id === targetId)) ||
+    (typeof photoOrId === "object" ? photoOrId : null);
+
+  if (!target?.url || !target.url.startsWith("/uploads/site-photos/")) {
+    return { photo: target || null, skipped: true };
+  }
+
+  const webMeta = getWebVariantMeta(target);
+  if (!webMeta) {
+    return { photo: target, skipped: true };
+  }
+
+  const isSeedOnlyWebp = Boolean(
+    target.isWebpSeedOnly || target.url.startsWith("/uploads/site-photos/web/")
+  );
+
+  if (!force || isSeedOnlyWebp) {
+    const existingWeb = getExistingWebVariantInfo(target);
+    if (existingWeb) {
+      if (target.webUrl !== existingWeb.webUrl || target.webSizeBytes !== existingWeb.webSizeBytes) {
+        const updatedPhoto = await applyWebpMetadataUpdates([
+          { id: target.id, webUrl: existingWeb.webUrl, webSizeBytes: existingWeb.webSizeBytes },
+        ]);
+        return { photo: updatedPhoto.get(target.id) || { ...target, ...existingWeb }, skipped: true };
+      }
+      return { photo: target, skipped: true };
+    }
+  }
+
+  if (isSeedOnlyWebp) {
+    return { photo: target, skipped: true };
+  }
+
+  const sourceFilename = path.basename(target.url.split("?")[0]);
+  const sourcePath = path.resolve(UPLOADS_DIR, sourceFilename);
+  if (!sourcePath.startsWith(UPLOADS_DIR + path.sep) || (!inputBuffer && !fs.existsSync(sourcePath))) {
+    return { photo: target, skipped: true };
+  }
+
+  const buffer = inputBuffer || fs.readFileSync(sourcePath);
+  const webpBuffer = await encodeWebpBuffer(buffer, sourcePath);
+  writeWebpAtomic(webMeta.webPath, webpBuffer);
+
+  const webSizeBytes = webpBuffer.length;
+  const updatedMap = await applyWebpMetadataUpdates([
+    { id: target.id, webUrl: webMeta.webUrl, webSizeBytes },
+  ]);
+
+  return {
+    photo: updatedMap.get(target.id) || { ...target, webUrl: webMeta.webUrl, webSizeBytes },
+    skipped: false,
+    savedBytes: Math.max(0, (target.sizeBytes || buffer.length) - webSizeBytes),
+  };
+}
+
+async function applyWebpMetadataUpdates(updates) {
+  const resultMap = new Map();
+  if (!updates || updates.length === 0) return resultMap;
+
+  const byId = new Map(updates.map((u) => [u.id, u]));
+  await enqueueStateUpdate(() => {
+    const state = readSiteMediaState();
+    let changed = false;
+    state.uploadedPhotos = state.uploadedPhotos.map((p) => {
+      const upd = byId.get(p.id);
+      if (!upd) return p;
+      const next = {
+        ...p,
+        webUrl: upd.webUrl,
+        webSizeBytes: upd.webSizeBytes,
+      };
+      resultMap.set(p.id, next);
+      if (p.webUrl !== upd.webUrl || p.webSizeBytes !== upd.webSizeBytes) {
+        changed = true;
+      }
+      return next;
+    });
+
+    for (const [slotKey, assigned] of Object.entries(state.slotAssignments || {})) {
+      if (!assigned) continue;
+      const upd =
+        (assigned.uploadId && byId.get(assigned.uploadId)) ||
+        updates.find((u) => {
+          const matchedPhoto = resultMap.get(u.id);
+          return matchedPhoto && matchedPhoto.url === assigned.publicUrl;
+        });
+      if (upd && assigned.webUrl !== upd.webUrl) {
+        state.slotAssignments[slotKey] = {
+          ...assigned,
+          webUrl: upd.webUrl,
+        };
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      writeSiteMediaState(state);
+    }
+  });
+  return resultMap;
+}
+
+let activeOptimizationPromise = null;
+let optimizationRunning = false;
+let lastOptimizationSummary = null;
+
+export function getOptimizationStatus() {
+  return {
+    isOptimizingWebp: optimizationRunning,
+    lastOptimizationSummary,
+  };
+}
+
+export async function ensureAllWebpVariants({ force = false, maxConcurrency = 2 } = {}) {
+  if (activeOptimizationPromise) {
+    return activeOptimizationPromise;
+  }
+
+  activeOptimizationPromise = (async () => {
+    optimizationRunning = true;
+    try {
+      ensureMediaDirs();
+      const state = readSiteMediaState();
+      const candidates = state.uploadedPhotos.filter((p) => {
+        if (!p?.url || !p.url.startsWith("/uploads/site-photos/")) return false;
+        if (p.isWebpSeedOnly || p.url.startsWith("/uploads/site-photos/web/")) return false;
+        if (force) return true;
+        return !getExistingWebVariantInfo(p);
+      });
+
+      let generatedCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      let savedBytes = 0;
+      const batchUpdates = [];
+      const workerCount = Math.max(1, Math.min(3, Number(maxConcurrency) || 2));
+
+      for (let i = 0; i < candidates.length; i += workerCount) {
+        const chunk = candidates.slice(i, i + workerCount);
+        const results = await Promise.all(
+          chunk.map(async (photo) => {
+            try {
+              const webMeta = getWebVariantMeta(photo);
+              if (!webMeta) return { status: "skipped" };
+              const sourceFilename = path.basename(photo.url.split("?")[0]);
+              const sourcePath = path.resolve(UPLOADS_DIR, sourceFilename);
+              if (!sourcePath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(sourcePath)) {
+                return { status: "skipped" };
+              }
+              const origBuf = fs.readFileSync(sourcePath);
+              const webpBuf = await encodeWebpBuffer(origBuf, sourcePath);
+              writeWebpAtomic(webMeta.webPath, webpBuf);
+              return {
+                status: "generated",
+                id: photo.id,
+                webUrl: webMeta.webUrl,
+                webSizeBytes: webpBuf.length,
+                saved: Math.max(0, (photo.sizeBytes || origBuf.length) - webpBuf.length),
+              };
+            } catch (err) {
+              console.warn(`[WebP] Failed to optimize ${photo?.id}:`, err?.message || err);
+              return { status: "failed" };
+            }
+          })
+        );
+
+        for (const res of results) {
+          if (res.status === "generated") {
+            generatedCount++;
+            savedBytes += res.saved;
+            batchUpdates.push({
+              id: res.id,
+              webUrl: res.webUrl,
+              webSizeBytes: res.webSizeBytes,
+            });
+          } else if (res.status === "failed") {
+            failedCount++;
+          } else {
+            skippedCount++;
+          }
+        }
+
+        if (batchUpdates.length >= 6) {
+          await applyWebpMetadataUpdates(batchUpdates.splice(0, batchUpdates.length));
+        }
+      }
+
+      if (batchUpdates.length > 0) {
+        await applyWebpMetadataUpdates(batchUpdates.splice(0, batchUpdates.length));
+      }
+
+      const finalState = readSiteMediaState();
+      lastOptimizationSummary = {
+        totalCandidates: candidates.length,
+        generatedCount,
+        skippedCount,
+        failedCount,
+        savedBytes,
+        completedAt: new Date().toISOString(),
+      };
+      if (generatedCount > 0) {
+        console.log(
+          `[WebP] Generated ${generatedCount} 1600px card(s), saved ${(savedBytes / (1024 * 1024)).toFixed(1)} MB.`
+        );
+      }
+      return {
+        ...lastOptimizationSummary,
+        diagnostics: getMediaDiagnostics(finalState),
+        state: finalState,
+      };
+    } finally {
+      optimizationRunning = false;
+      activeOptimizationPromise = null;
+    }
+  })();
+
+  return activeOptimizationPromise;
+}
+
+let startupScheduled = false;
+export function scheduleBackgroundWebpOptimization(delayMs = 1500) {
+  if (startupScheduled) return;
+  startupScheduled = true;
+  const timer = setTimeout(() => {
+    void ensureAllWebpVariants().catch((err) => {
+      console.warn("[WebP] Background startup optimization error:", err?.message || err);
+    });
+  }, delayMs);
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
 }
 
 export function findExistingMediaHashes(hashes = []) {
@@ -835,15 +1501,53 @@ export function getMediaDiagnostics(activeState) {
     uploadsWritable = false;
   }
 
-  let diskFileCount = 0;
+  let originalFileCount = 0;
   try {
-    diskFileCount = fs
+    originalFileCount = fs
       .readdirSync(UPLOADS_DIR)
-      .filter((f) => !f.startsWith(".") && IMAGE_EXTENSIONS.has(path.extname(f).toLowerCase())).length;
+      .filter((f) => {
+        if (f.startsWith(".") || !IMAGE_EXTENSIONS.has(path.extname(f).toLowerCase())) return false;
+        try {
+          return fs.statSync(path.join(UPLOADS_DIR, f)).isFile();
+        } catch {
+          return false;
+        }
+      }).length;
   } catch {
-    diskFileCount = 0;
+    originalFileCount = 0;
   }
 
+  const photos = Array.isArray(state?.uploadedPhotos) ? state.uploadedPhotos : [];
+  let optimizedCount = 0;
+  let pendingOptimizationCount = 0;
+  let webpSeedOnlyCount = 0;
+  let totalOriginalBytes = 0;
+  let totalWebBytes = 0;
+  let optimizedOriginalBytes = 0;
+
+  for (const photo of photos) {
+    const origBytes = Number(photo?.sizeBytes) || 0;
+    const webBytes = Number(photo?.webSizeBytes) || 0;
+    const isSeedOnly = Boolean(
+      photo?.isWebpSeedOnly ||
+        (typeof photo?.url === "string" && photo.url.startsWith("/uploads/site-photos/web/"))
+    );
+    if (isSeedOnly) {
+      webpSeedOnlyCount++;
+    }
+    totalOriginalBytes += origBytes;
+    if (photo?.webUrl) {
+      optimizedCount++;
+      totalWebBytes += webBytes;
+      if (webBytes > 0 && !isSeedOnly) {
+        optimizedOriginalBytes += origBytes;
+      }
+    } else {
+      pendingOptimizationCount++;
+    }
+  }
+
+  const diskFileCount = originalFileCount > 0 ? originalFileCount : optimizedCount;
   const isProduction = process.env.NODE_ENV === "production";
   return {
     isProduction,
@@ -851,29 +1555,65 @@ export function getMediaDiagnostics(activeState) {
     storageKind: USING_EXTERNAL_STORAGE ? "external-persistent" : "project-local",
     uploadsWritable,
     seedCount: seed?.uploadedPhotos?.length ?? 0,
-    activePhotoCount: Array.isArray(state?.uploadedPhotos) ? state.uploadedPhotos.length : 0,
+    activePhotoCount: photos.length,
     diskFileCount,
-    samplePhotoUrl: state?.uploadedPhotos?.[0]?.url || null,
+    originalFileCount,
+    webpSeedOnlyCount,
+    samplePhotoUrl: photos?.[0]?.url || null,
+    optimizedCount,
+    pendingOptimizationCount,
+    totalOriginalBytes,
+    totalWebBytes,
+    optimizedOriginalBytes,
+    isOptimizingWebp: optimizationRunning,
   };
 }
 
 export function updateSiteMediaSlots(slotAssignments) {
   const state = readSiteMediaState();
-  state.slotAssignments = slotAssignments;
+  const byId = new Map(state.uploadedPhotos.map((p) => [p.id, p]));
+  const byUrl = new Map(state.uploadedPhotos.map((p) => [p.url, p]));
+  const enriched = {};
+  for (const [key, assigned] of Object.entries(slotAssignments || {})) {
+    if (!assigned || typeof assigned !== "object") continue;
+    const matched =
+      (assigned.uploadId && byId.get(assigned.uploadId)) ||
+      (assigned.publicUrl && byUrl.get(assigned.publicUrl)) ||
+      null;
+    enriched[key] = {
+      ...assigned,
+      webUrl: matched?.webUrl || assigned.webUrl || undefined,
+    };
+  }
+  state.slotAssignments = enriched;
   writeSiteMediaState(state);
   return state.slotAssignments;
 }
 
 export function deleteSiteMediaUpload(targetId) {
   const state = readSiteMediaState();
+  const seed = readJsonManifestFile(MEDIA_SEED_FILE);
+  const seedIds = new Set((seed?.uploadedPhotos ?? []).map((p) => p?.id).filter(Boolean));
   const target = state.uploadedPhotos.find((p) => p.id === targetId);
   if (target?.url) {
-    const filename = path.basename(target.url);
-    const filePath = path.resolve(UPLOADS_DIR, filename);
-    if (filePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(filePath)) {
+    const filePath = resolveLocalMediaFilePath(target.url);
+    if (filePath && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
   }
+  const webMeta = target ? getWebVariantMeta(target) : getWebVariantMeta(targetId);
+  if (webMeta?.webPath && webMeta.webPath.startsWith(WEB_UPLOADS_DIR + path.sep) && fs.existsSync(webMeta.webPath)) {
+    try {
+      fs.unlinkSync(webMeta.webPath);
+    } catch {
+      // ignore unlink failures
+    }
+  }
+  const deletedSeedIds = Array.isArray(state.deletedSeedIds) ? [...state.deletedSeedIds] : [];
+  if (seedIds.has(targetId) && !deletedSeedIds.includes(targetId)) {
+    deletedSeedIds.push(targetId);
+  }
+  state.deletedSeedIds = deletedSeedIds;
   state.uploadedPhotos = state.uploadedPhotos.filter((p) => p.id !== targetId);
   for (const [slotKey, assigned] of Object.entries(state.slotAssignments)) {
     if (assigned?.uploadId === targetId) {

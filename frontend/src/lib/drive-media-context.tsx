@@ -85,6 +85,10 @@ export type UploadedSitePhoto = {
   resolutionTier: "4K+" | "Full HD" | "HD" | "Standard";
   orientation: "landscape" | "portrait" | "square";
   url: string;
+  webUrl?: string;
+  webSizeBytes?: number;
+  isWebpSeedOnly?: boolean;
+  seedOriginalBytes?: number;
   source: "upload" | "drive" | "google-photos";
   createdTime?: string;
 };
@@ -95,6 +99,10 @@ export type UnifiedPhoto = {
   driveFileId?: string;
   uploadId?: string;
   publicUrl?: string;
+  webUrl?: string;
+  webSizeBytes?: number;
+  isWebpSeedOnly?: boolean;
+  seedOriginalBytes?: number;
   thumbnailLink?: string;
   name: string;
   identifiedTitle?: string;
@@ -116,6 +124,7 @@ export type SlotAssignment = {
   fileId?: string;
   uploadId?: string;
   publicUrl?: string;
+  webUrl?: string;
   name: string;
   width: number;
   height: number;
@@ -187,7 +196,15 @@ export type MediaDiagnostics = {
   seedCount: number;
   activePhotoCount: number;
   diskFileCount: number;
+  originalFileCount?: number;
+  webpSeedOnlyCount?: number;
   samplePhotoUrl: string | null;
+  optimizedCount: number;
+  pendingOptimizationCount: number;
+  totalOriginalBytes: number;
+  totalWebBytes: number;
+  optimizedOriginalBytes: number;
+  isOptimizingWebp: boolean;
 };
 
 export type ServeCheckResult = {
@@ -214,6 +231,7 @@ type DriveMediaContextValue = {
   isScanningDuplicates: boolean;
   isRemovingDuplicates: boolean;
   isVerifyingServing: boolean;
+  isOptimizingWebp: boolean;
   duplicateScanResult: DuplicateScanResult | null;
   needsIdentificationCount: number;
   driveSyncProgress: { total: number; cached: number } | null;
@@ -245,6 +263,11 @@ type DriveMediaContextValue = {
   refreshPhotos: (folderId?: string, query?: string) => Promise<void>;
   refreshSiteMedia: () => Promise<void>;
   verifyPhotoServing: (urlOverride?: string) => Promise<ServeCheckResult>;
+  optimizeMissingWebp: (force?: boolean) => Promise<{
+    generatedCount: number;
+    savedBytes: number;
+    pendingOptimizationCount: number;
+  }>;
   identifyAllPhotos: (force?: boolean) => Promise<{ identified: number; total: number }>;
   scanDuplicates: (maxPerScene?: number) => Promise<DuplicateScanResult>;
   removeDuplicates: (
@@ -466,6 +489,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
   const [isScanningDuplicates, setIsScanningDuplicates] = useState(false);
   const [isRemovingDuplicates, setIsRemovingDuplicates] = useState(false);
   const [isVerifyingServing, setIsVerifyingServing] = useState(false);
+  const [isOptimizingWebp, setIsOptimizingWebp] = useState(false);
   const [duplicateScanResult, setDuplicateScanResult] = useState<DuplicateScanResult | null>(null);
   const [needsIdentificationCount, setNeedsIdentificationCount] = useState(0);
   const [driveSyncProgress, setDriveSyncProgress] = useState<{
@@ -621,6 +645,8 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
           driveFileId: u.driveFileId,
           uploadId: u.id,
           publicUrl: u.url,
+          webUrl: u.webUrl,
+          webSizeBytes: u.webSizeBytes,
           name: u.identifiedTitle || u.name,
           identifiedTitle: u.identifiedTitle,
           aiCategory: u.aiCategory,
@@ -756,6 +782,87 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
       // fallback cleanly to localStorage state
     }
   }, [restoreBackupsToServer, syncServerPhotosToBackup, verifyPhotoServing]);
+
+  const optimizeMissingWebp = useCallback(
+    async (force = false) => {
+      setIsOptimizingWebp(true);
+      try {
+        const res = await fetch("/api/site-media/optimize-webp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.message || "Could not optimize WebP photos right now.");
+        }
+        if (data?.state) {
+          if (Array.isArray(data.state.uploadedPhotos)) {
+            setUploadedPhotos(data.state.uploadedPhotos);
+          }
+          if (data.state.slotAssignments && typeof data.state.slotAssignments === "object") {
+            setSlotAssignments(data.state.slotAssignments);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(data.state.slotAssignments));
+            } catch {
+              // ignore
+            }
+          }
+          setNeedsIdentificationCount(Number(data.state.needsIdentificationCount ?? 0));
+        }
+        if (data?.diagnostics) {
+          setMediaDiagnostics(data.diagnostics);
+        }
+        invalidateStoryCaches();
+        return {
+          generatedCount: Number(data?.generatedCount ?? 0),
+          savedBytes: Number(data?.savedBytes ?? 0),
+          pendingOptimizationCount: Number(data?.diagnostics?.pendingOptimizationCount ?? 0),
+        };
+      } finally {
+        setIsOptimizingWebp(false);
+      }
+    },
+    [invalidateStoryCaches]
+  );
+
+  // Poll diagnostics gently while server background WebP queue finishes initial optimization
+  useEffect(() => {
+    const isBusy =
+      Boolean(mediaDiagnostics?.isOptimizingWebp) ||
+      (mediaDiagnostics?.pendingOptimizationCount ?? 0) > 0;
+    if (!isBusy || storageMode === "vps-connected") return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch("/api/site-media/diagnostics", { cache: "no-store" });
+        if (!res.ok) return;
+        const diag = (await res.json().catch(() => null)) as MediaDiagnostics | null;
+        if (!diag) return;
+        setMediaDiagnostics(diag);
+        if (!diag.isOptimizingWebp && diag.pendingOptimizationCount === 0) {
+          const mediaRes = await fetch("/api/site-media", { cache: "no-store" }).catch(() => null);
+          const mediaData = mediaRes?.ok ? await mediaRes.json().catch(() => null) : null;
+          if (Array.isArray(mediaData?.uploadedPhotos)) {
+            setUploadedPhotos(mediaData.uploadedPhotos);
+          }
+          if (mediaData?.slotAssignments) {
+            setSlotAssignments(mediaData.slotAssignments);
+          }
+          invalidateStoryCaches();
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 3000);
+
+    return () => window.clearInterval(timer);
+  }, [
+    mediaDiagnostics?.isOptimizingWebp,
+    mediaDiagnostics?.pendingOptimizationCount,
+    storageMode,
+    invalidateStoryCaches,
+  ]);
 
   const identifyAllPhotos = useCallback(
     async (force = false) => {
@@ -1180,6 +1287,10 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         driveFileId: u.driveFileId,
         uploadId: u.id,
         publicUrl: u.url,
+        webUrl: u.webUrl,
+        webSizeBytes: u.webSizeBytes,
+        isWebpSeedOnly: u.isWebpSeedOnly,
+        seedOriginalBytes: u.seedOriginalBytes,
         name: u.identifiedTitle || u.name,
         identifiedTitle: u.identifiedTitle,
         aiCategory: u.aiCategory,
@@ -1252,6 +1363,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
           fileId: photo.driveFileId,
           uploadId: photo.uploadId,
           publicUrl: photo.publicUrl,
+          webUrl: photo.webUrl,
           name: photo.name,
           width: photo.width,
           height: photo.height,
@@ -1284,6 +1396,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
               fileId: photo.driveFileId,
               uploadId: saved.id,
               publicUrl: saved.url,
+              webUrl: saved.webUrl,
               name: saved.name,
               width: saved.width,
               height: saved.height,
@@ -1804,6 +1917,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         isScanningDuplicates,
         isRemovingDuplicates,
         isVerifyingServing,
+        isOptimizingWebp,
         duplicateScanResult,
         needsIdentificationCount,
         driveSyncProgress,
@@ -1835,6 +1949,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         refreshPhotos,
         refreshSiteMedia,
         verifyPhotoServing,
+        optimizeMissingWebp,
         identifyAllPhotos,
         scanDuplicates,
         removeDuplicates,

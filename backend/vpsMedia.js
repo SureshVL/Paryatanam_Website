@@ -192,6 +192,7 @@ function normalizeVpsManifest(raw, baseUrl) {
     ? raw.uploadedPhotos.map((p) => ({
         ...p,
         url: normalizeVpsPhotoUrl(p.url, baseUrl),
+        webUrl: p.webUrl ? normalizeVpsPhotoUrl(p.webUrl, baseUrl) : p.webUrl,
       }))
     : [];
 
@@ -204,6 +205,9 @@ function normalizeVpsManifest(raw, baseUrl) {
         publicUrl: assigned.publicUrl
           ? normalizeVpsPhotoUrl(assigned.publicUrl, baseUrl)
           : assigned.publicUrl,
+        webUrl: assigned.webUrl
+          ? normalizeVpsPhotoUrl(assigned.webUrl, baseUrl)
+          : assigned.webUrl,
       };
     }
   }
@@ -349,7 +353,13 @@ export async function pushUploadToVps(payload) {
       if (chunkIndex === totalChunks - 1) {
         invalidateVpsManifestCache();
         const photo = data.photo
-          ? { ...data.photo, url: normalizeVpsPhotoUrl(data.photo.url, cfg.baseUrl) }
+          ? {
+              ...data.photo,
+              url: normalizeVpsPhotoUrl(data.photo.url, cfg.baseUrl),
+              webUrl: data.photo.webUrl
+                ? normalizeVpsPhotoUrl(data.photo.webUrl, cfg.baseUrl)
+                : data.photo.webUrl,
+            }
           : normalizeVpsPhotoUrl(data?.url, cfg.baseUrl);
         return {
           photo,
@@ -380,7 +390,13 @@ export async function pushUploadToVps(payload) {
 
   invalidateVpsManifestCache();
   const photo = data.photo
-    ? { ...data.photo, url: normalizeVpsPhotoUrl(data.photo.url, cfg.baseUrl) }
+    ? {
+        ...data.photo,
+        url: normalizeVpsPhotoUrl(data.photo.url, cfg.baseUrl),
+        webUrl: data.photo.webUrl
+          ? normalizeVpsPhotoUrl(data.photo.webUrl, cfg.baseUrl)
+          : data.photo.webUrl,
+      }
     : normalizeVpsPhotoUrl(data?.url, cfg.baseUrl);
   return {
     photo,
@@ -426,6 +442,9 @@ export async function pushSlotsToVps(slotAssignments) {
       publicUrl: assigned.publicUrl?.startsWith("/uploads/site-photos/")
         ? normalizeVpsPhotoUrl(assigned.publicUrl, cfg.baseUrl)
         : assigned.publicUrl,
+      webUrl: assigned.webUrl?.startsWith("/uploads/site-photos/")
+        ? normalizeVpsPhotoUrl(assigned.webUrl, cfg.baseUrl)
+        : assigned.webUrl,
     };
   }
 

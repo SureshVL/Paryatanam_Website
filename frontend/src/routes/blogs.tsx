@@ -6,9 +6,8 @@ import { PageShell } from "@/components/site/PageShell";
 import { PageHero } from "@/components/site/PageHero";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import heroTaj from "@/assets/hero-taj.jpg";
 import { getBlogs, type BlogRecord } from "@/lib/api";
-import { resolveSiteImageUrl } from "@/lib/media-assets";
+import { handleWebpWithOriginalFallback, resolveSiteImageUrl } from "@/lib/media-assets";
 
 export const Route = { component: BlogsPage };
 
@@ -56,7 +55,7 @@ function BlogsPage() {
 
   const heroBannerImg = useMemo(() => {
     const landscape = blogs.find((b) => b.orientation === "landscape") ?? featured;
-    return landscape ? resolveBlogImg(landscape.image) : undefined;
+    return landscape ? resolveBlogImg(landscape.webImage || landscape.image) : undefined;
   }, [blogs, featured]);
 
   return (
@@ -78,10 +77,10 @@ function BlogsPage() {
             <article className="surface-card grid gap-0 overflow-hidden lg:grid-cols-2">
               <div className="img-zoom aspect-[16/10] lg:aspect-auto lg:max-h-[420px] bg-muted">
                 <img
-                  src={resolveBlogImg(featured.image)}
+                  src={resolveBlogImg(featured.webImage || featured.image)}
                   alt={featured.title}
                   onError={(e) => {
-                    e.currentTarget.src = heroTaj;
+                    handleWebpWithOriginalFallback(e.currentTarget, featured.image, "heroTaj");
                   }}
                   className={`h-full w-full object-cover ${
                     featured.orientation === "portrait" ? "object-top" : "object-center"
@@ -177,7 +176,7 @@ function BlogsPage() {
 }
 
 function BlogCard({ blog }: { blog: BlogRecord }) {
-  const image = resolveBlogImg(blog.image);
+  const image = resolveBlogImg(blog.webImage || blog.image);
   return (
     <Link to={`/blogs/${blog.slug}`} className="surface-card hover-lift group block overflow-hidden">
       <div className="img-zoom aspect-[4/3] bg-muted">
@@ -185,7 +184,7 @@ function BlogCard({ blog }: { blog: BlogRecord }) {
           src={image}
           alt={blog.title}
           onError={(e) => {
-            e.currentTarget.src = heroTaj;
+            handleWebpWithOriginalFallback(e.currentTarget, blog.image, "heroTaj");
           }}
           className={`h-full w-full object-cover ${
             blog.orientation === "portrait" ? "object-top" : "object-center"

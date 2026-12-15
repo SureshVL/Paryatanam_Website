@@ -45,7 +45,7 @@ import {
   type WebsiteImageSlotKey,
 } from "@/lib/drive-media-context";
 import { getBlogs, getReviews, type ReviewPhoto } from "@/lib/api";
-import { resolveSiteImageUrl } from "@/lib/media-assets";
+import { handleWebpWithOriginalFallback, resolveSiteImageUrl } from "@/lib/media-assets";
 
 import heroTaj from "@/assets/hero-taj.jpg";
 import heroTemple from "@/assets/hero-temple.jpg";
@@ -275,6 +275,7 @@ function HeroMarquee() {
                 <SmartImage
                   driveFileId={photo.driveFileId}
                   publicUrl={photo.publicUrl}
+                  webUrl={photo.webUrl}
                   thumbnailLink={photo.thumbnailLink}
                   fallbackSrc={heroTaj}
                   fallbackMode="hide"
@@ -347,6 +348,7 @@ function HeroMarquee() {
               <SmartImage
                 driveFileId={selectedPhoto.driveFileId}
                 publicUrl={selectedPhoto.publicUrl}
+                preferOriginal
                 thumbnailLink={selectedPhoto.thumbnailLink}
                 fallbackSrc={heroTaj}
                 alt={stripFileExt(selectedPhoto.name)}
@@ -1370,11 +1372,11 @@ function Testimonials() {
                       title={p.title}
                     >
                       <img
-                        src={resolveSiteImageUrl(p.url, "heroTaj")}
+                        src={resolveSiteImageUrl(p.webUrl || p.url, "heroTaj")}
                         alt={p.title}
                         loading="lazy"
                         onError={(e) => {
-                          e.currentTarget.src = heroTaj;
+                          handleWebpWithOriginalFallback(e.currentTarget, p.url, "heroTaj");
                         }}
                         className={`h-full w-full object-cover transition-transform duration-300 group-hover:scale-105 ${
                           p.orientation === "portrait" ? "object-top" : "object-center"
@@ -1515,11 +1517,11 @@ function BlogsSection() {
             >
               <div className="img-zoom aspect-[16/10] bg-muted">
                 <img
-                  src={resolveSiteImageUrl(p.image, "heroTaj")}
+                  src={resolveSiteImageUrl(p.webImage || p.image, "heroTaj")}
                   alt={p.title}
                   loading="lazy"
                   onError={(e) => {
-                    e.currentTarget.src = heroTaj;
+                    handleWebpWithOriginalFallback(e.currentTarget, p.image, "heroTaj");
                   }}
                   className={`h-full w-full object-cover ${
                     p.orientation === "portrait" ? "object-top" : "object-center"

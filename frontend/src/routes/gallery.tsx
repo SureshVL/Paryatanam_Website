@@ -6,7 +6,7 @@ import { PageShell } from "@/components/site/PageShell";
 import { PageHero } from "@/components/site/PageHero";
 import { Button } from "@/components/ui/button";
 import { getGalleries, type GalleryPhotoItem } from "@/lib/api";
-import { resolveSiteImageUrl } from "@/lib/media-assets";
+import { handleWebpWithOriginalFallback, resolveSiteImageUrl } from "@/lib/media-assets";
 import destHimalaya from "@/assets/dest-himalaya.jpg";
 
 export const Route = { component: PublicGalleryPage };
@@ -38,7 +38,9 @@ function PublicGalleryPage() {
   const heroImage = useMemo(() => {
     const allPhotos = galleries.flatMap((g) => g.photos);
     const landscape = allPhotos.find((p) => p.orientation === "landscape") ?? allPhotos[0];
-    return landscape ? resolveSiteImageUrl(landscape.url, "destHimalaya") : destHimalaya;
+    return landscape
+      ? resolveSiteImageUrl(landscape.webUrl || landscape.url, "destHimalaya")
+      : destHimalaya;
   }, [galleries]);
 
   return (
@@ -126,11 +128,15 @@ function PublicGalleryPage() {
                         className="block w-full overflow-hidden bg-muted text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <img
-                          src={resolveSiteImageUrl(photo.url, "destHimalaya")}
+                          src={resolveSiteImageUrl(photo.webUrl || photo.url, "destHimalaya")}
                           alt={photo.title}
                           loading="lazy"
                           onError={(e) => {
-                            e.currentTarget.src = destHimalaya;
+                            handleWebpWithOriginalFallback(
+                              e.currentTarget,
+                              photo.url,
+                              "destHimalaya"
+                            );
                           }}
                           className={`w-full object-cover transition-transform duration-500 group-hover:scale-[1.03] ${
                             photo.orientation === "portrait"

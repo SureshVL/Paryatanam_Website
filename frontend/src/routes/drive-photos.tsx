@@ -93,6 +93,7 @@ function DrivePhotosPage() {
     isScanningDuplicates,
     isRemovingDuplicates,
     isVerifyingServing,
+    isOptimizingWebp,
     duplicateScanResult,
     needsIdentificationCount,
     driveSyncProgress,
@@ -122,6 +123,7 @@ function DrivePhotosPage() {
     refreshPhotos,
     refreshSiteMedia,
     verifyPhotoServing,
+    optimizeMissingWebp,
     identifyAllPhotos,
     scanDuplicates,
     removeDuplicates,
@@ -635,8 +637,70 @@ function DrivePhotosPage() {
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>
-                    Files on disk: <strong className="text-foreground">{mediaDiagnostics.diskFileCount}</strong> /{" "}
-                    {mediaDiagnostics.seedCount || 82} curated
+                    {(mediaDiagnostics.webpSeedOnlyCount ?? 0) > 0 &&
+                    (mediaDiagnostics.originalFileCount ?? 0) === 0 ? (
+                      <>
+                        Files on disk:{" "}
+                        <strong className="text-foreground">
+                          {mediaDiagnostics.diskFileCount}
+                        </strong>{" "}
+                        / {mediaDiagnostics.seedCount || 82} curated (WebP seed)
+                      </>
+                    ) : (mediaDiagnostics.webpSeedOnlyCount ?? 0) > 0 ? (
+                      <>
+                        Files on disk:{" "}
+                        <strong className="text-foreground">
+                          {mediaDiagnostics.originalFileCount}
+                        </strong>{" "}
+                        4K +{" "}
+                        <strong className="text-foreground">
+                          {mediaDiagnostics.webpSeedOnlyCount}
+                        </strong>{" "}
+                        WebP seed
+                      </>
+                    ) : (
+                      <>
+                        Files on disk:{" "}
+                        <strong className="text-foreground">
+                          {mediaDiagnostics.diskFileCount}
+                        </strong>{" "}
+                        / {mediaDiagnostics.seedCount || 82} curated
+                      </>
+                    )}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    WebP Cards (1600px):{" "}
+                    <strong
+                      className={
+                        mediaDiagnostics.pendingOptimizationCount === 0 &&
+                        mediaDiagnostics.activePhotoCount > 0
+                          ? "text-emerald-700"
+                          : "text-foreground"
+                      }
+                    >
+                      {mediaDiagnostics.optimizedCount}/{mediaDiagnostics.activePhotoCount}
+                    </strong>
+                    {mediaDiagnostics.optimizedOriginalBytes > 0 &&
+                    mediaDiagnostics.totalWebBytes > 0 ? (
+                      <>
+                        {" "}
+                        (
+                        {Math.max(
+                          0,
+                          Math.round(
+                            ((mediaDiagnostics.optimizedOriginalBytes -
+                              mediaDiagnostics.totalWebBytes) /
+                              mediaDiagnostics.optimizedOriginalBytes) *
+                              100
+                          )
+                        )}
+                        % smaller · {formatFileSize(mediaDiagnostics.optimizedOriginalBytes)} →{" "}
+                        {formatFileSize(mediaDiagnostics.totalWebBytes)})
+                      </>
+                    ) : mediaDiagnostics.totalWebBytes > 0 ? (
+                      <> ({formatFileSize(mediaDiagnostics.totalWebBytes)} via Git WebP seed)</>
+                    ) : null}
                   </span>
                   {serveCheckResult && (
                     <>
@@ -656,17 +720,52 @@ function DrivePhotosPage() {
                 </div>
 
                 {photos.length > 0 && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-7 px-2.5 text-[11px]"
-                    disabled={isVerifyingServing}
-                    onClick={() => void verifyPhotoServing()}
-                  >
-                    <RefreshCw className={`h-3 w-3 ${isVerifyingServing ? "animate-spin" : ""}`} />
-                    {isVerifyingServing ? "Checking..." : "Verify Live Image URL"}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(mediaDiagnostics.pendingOptimizationCount > 0 ||
+                      mediaDiagnostics.isOptimizingWebp ||
+                      isOptimizingWebp) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 text-[11px]"
+                        disabled={isOptimizingWebp || mediaDiagnostics.isOptimizingWebp}
+                        onClick={async () => {
+                          setUploadError(null);
+                          try {
+                            const res = await optimizeMissingWebp(false);
+                            setStatusMessage(
+                              `Optimized ${res.generatedCount} photo(s) to 1600px WebP (saved ${formatFileSize(
+                                res.savedBytes
+                              )}).`
+                            );
+                          } catch (err: any) {
+                            setUploadError(err?.message || "WebP optimization failed.");
+                          }
+                        }}
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${
+                            isOptimizingWebp || mediaDiagnostics.isOptimizingWebp ? "animate-spin" : ""
+                          }`}
+                        />
+                        {isOptimizingWebp || mediaDiagnostics.isOptimizingWebp
+                          ? "Optimizing WebP..."
+                          : `Optimize Pending WebP (${mediaDiagnostics.pendingOptimizationCount})`}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2.5 text-[11px]"
+                      disabled={isVerifyingServing}
+                      onClick={() => void verifyPhotoServing()}
+                    >
+                      <RefreshCw className={`h-3 w-3 ${isVerifyingServing ? "animate-spin" : ""}`} />
+                      {isVerifyingServing ? "Checking..." : "Verify Live Image URL"}
+                    </Button>
+                  </div>
                 )}
               </div>
             )}
@@ -766,7 +865,7 @@ function DrivePhotosPage() {
                     </Button>
                   </div>
                   <p>
-                    Important: Never enable PM2 <code>--watch</code> in production, and verify your Nginx config proxies both <code>/uploads/</code> and <code>/api/</code> to port 3000 before static file rules. Then drop all 82 photos below once—every curated AI title, story, and homepage slot restores automatically.
+                    Important: Never enable PM2 <code>--watch</code> in production, and verify your Nginx config proxies both <code>/uploads/</code> and <code>/api/</code> to port 3000 before static file rules. All 82 curated 1600px WebP photos from Git automatically copy into <code>/var/www/paryatanam-media</code> on startup, and dropping 4K originals below upgrades any photo in place.
                   </p>
                 </div>
 
@@ -829,6 +928,8 @@ function DrivePhotosPage() {
                     source: "google-photos",
                     uploadId: u.id,
                     publicUrl: u.url,
+                    webUrl: u.webUrl,
+                    webSizeBytes: u.webSizeBytes,
                     name: u.name,
                     mimeType: u.mimeType,
                     sizeBytes: u.sizeBytes,
@@ -1222,6 +1323,7 @@ function DrivePhotosPage() {
                       <SmartImage
                         driveFileId={photo.driveFileId}
                         publicUrl={photo.publicUrl}
+                        webUrl={photo.webUrl}
                         thumbnailLink={photo.thumbnailLink}
                         fallbackSrc={heroTemple}
                         alt={photo.name}
@@ -1276,13 +1378,27 @@ function DrivePhotosPage() {
                             {[photo.aiCategory, photo.aiLocation].filter(Boolean).join(" · ")}
                           </p>
                         )}
-                        <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                        <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
                           {photo.width > 0 && (
                             <span>
                               {photo.width}×{photo.height}px
                             </span>
                           )}
-                          {photo.sizeBytes > 0 && <span>· {formatFileSize(photo.sizeBytes)}</span>}
+                          {photo.isWebpSeedOnly ? (
+                            <span className="font-medium text-emerald-700">
+                              · WebP Seed (1600px) ·{" "}
+                              {formatFileSize(photo.webSizeBytes || photo.sizeBytes)}
+                            </span>
+                          ) : (
+                            <>
+                              {photo.sizeBytes > 0 && <span>· {formatFileSize(photo.sizeBytes)}</span>}
+                              {photo.webSizeBytes && photo.webSizeBytes > 0 ? (
+                                <span className="font-medium text-emerald-700">
+                                  · {formatFileSize(photo.webSizeBytes)} WebP
+                                </span>
+                              ) : null}
+                            </>
+                          )}
                           {photo.cameraModel && (
                             <span className="inline-flex items-center gap-1">
                               · <Camera className="h-3 w-3" /> {photo.cameraModel}
@@ -1344,8 +1460,12 @@ function DrivePhotosPage() {
               <div>
                 <p className="text-sm font-semibold">{lightboxPhoto.name}</p>
                 <p className="text-xs text-white/70">
-                  {lightboxPhoto.width}×{lightboxPhoto.height}px · {lightboxPhoto.resolutionTier} ·{" "}
-                  {formatFileSize(lightboxPhoto.sizeBytes)}
+                  {lightboxPhoto.width}×{lightboxPhoto.height}px ·{" "}
+                  {lightboxPhoto.isWebpSeedOnly
+                    ? `WebP Seed (1600px) · ${formatFileSize(
+                        lightboxPhoto.webSizeBytes || lightboxPhoto.sizeBytes
+                      )}`
+                    : `${lightboxPhoto.resolutionTier} · ${formatFileSize(lightboxPhoto.sizeBytes)}`}
                 </p>
               </div>
               <button
@@ -1360,6 +1480,7 @@ function DrivePhotosPage() {
               <SmartImage
                 driveFileId={lightboxPhoto.driveFileId}
                 publicUrl={lightboxPhoto.publicUrl}
+                preferOriginal
                 thumbnailLink={lightboxPhoto.thumbnailLink}
                 fallbackSrc={heroTemple}
                 alt={lightboxPhoto.name}
