@@ -27,6 +27,7 @@ import {
   removePhotoBackup,
   savePhotoBackup,
 } from "./photo-backup-db";
+import { md5Buffer } from "./md5";
 
 export type WebsiteImageSlotKey =
   | "heroTemple"
@@ -154,6 +155,50 @@ export type DuplicateScanResult = {
   aiError: string | null;
 };
 
+export type UploadProgressState = {
+  total: number;
+  processed: number;
+  uploaded: number;
+  skipped: number;
+  failed: number;
+  currentFilename: string;
+  phase: "hashing" | "uploading" | "verifying";
+};
+
+export type FailedUploadItem = {
+  id: string;
+  filename: string;
+  reason: string;
+  file: File;
+};
+
+export type UploadSummary = {
+  total: number;
+  uploaded: number;
+  skipped: number;
+  failed: number;
+};
+
+export type MediaDiagnostics = {
+  isProduction: boolean;
+  runtimeMode: "production" | "development";
+  storageKind: "external-persistent" | "project-local";
+  uploadsWritable: boolean;
+  seedCount: number;
+  activePhotoCount: number;
+  diskFileCount: number;
+  samplePhotoUrl: string | null;
+};
+
+export type ServeCheckResult = {
+  checkedUrl: string | null;
+  ok: boolean;
+  status: number;
+  contentType: string | null;
+  checkedAt: number;
+  error: string | null;
+};
+
 type DriveMediaContextValue = {
   googleUser: User | null;
   accessToken: string | null;
@@ -168,10 +213,16 @@ type DriveMediaContextValue = {
   isSavingVpsConfig: boolean;
   isScanningDuplicates: boolean;
   isRemovingDuplicates: boolean;
+  isVerifyingServing: boolean;
   duplicateScanResult: DuplicateScanResult | null;
   needsIdentificationCount: number;
   driveSyncProgress: { total: number; cached: number } | null;
   vpsSyncProgress: { total: number; synced: number } | null;
+  uploadProgress: UploadProgressState | null;
+  lastUploadSummary: UploadSummary | null;
+  failedUploads: FailedUploadItem[];
+  mediaDiagnostics: MediaDiagnostics | null;
+  serveCheckResult: ServeCheckResult | null;
   driveError: string | null;
   storageMode: "vps-connected" | "vps-error" | "local-fallback";
   vpsHost: string | null;
@@ -193,6 +244,7 @@ type DriveMediaContextValue = {
   disconnectGoogleDrive: () => Promise<void>;
   refreshPhotos: (folderId?: string, query?: string) => Promise<void>;
   refreshSiteMedia: () => Promise<void>;
+  verifyPhotoServing: (urlOverride?: string) => Promise<ServeCheckResult>;
   identifyAllPhotos: (force?: boolean) => Promise<{ identified: number; total: number }>;
   scanDuplicates: (maxPerScene?: number) => Promise<DuplicateScanResult>;
   removeDuplicates: (
@@ -204,6 +256,8 @@ type DriveMediaContextValue = {
   disconnectVpsConfig: () => Promise<void>;
   syncToVps: () => Promise<{ synced: number; total: number }>;
   uploadLocalPhotos: (files: FileList | File[]) => Promise<UploadedSitePhoto[]>;
+  retryFailedUploads: () => Promise<UploadedSitePhoto[]>;
+  clearFailedUploads: () => void;
   importGooglePhotosLink: (url: string) => Promise<UploadedSitePhoto[]>;
   deleteUploadedPhoto: (uploadId: string) => Promise<void>;
   assignPhotoToSlot: (slotKey: WebsiteImageSlotKey, photo: UnifiedPhoto) => Promise<void>;
@@ -227,6 +281,31 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+function isTransientStatus(status: number) {
+  return status === 502 || status === 503 || status === 504 || status === 429;
+}
+
+async function fetchWithTransientRetry(url: string, init: RequestInit): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if (attempt === 0 && isTransientStatus(res.status)) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Network request failed");
+}
+
 async function postUploadPayload(payload: {
   filename: string;
   mimeType: string;
@@ -234,6 +313,7 @@ async function postUploadPayload(payload: {
   width?: number;
   height?: number;
   driveFileId?: string;
+  originalHash?: string;
   source?: string;
 }): Promise<UploadedSitePhoto> {
   const CHUNK_THRESHOLD = 600_000;
@@ -254,7 +334,7 @@ async function postUploadPayload(payload: {
           ? { ...meta, uploadId, chunkIndex, totalChunks, chunk }
           : { uploadId, chunkIndex, totalChunks, chunk };
 
-      const res = await fetch("/api/site-media/upload-chunk", {
+      const res = await fetchWithTransientRetry("/api/site-media/upload-chunk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -275,7 +355,7 @@ async function postUploadPayload(payload: {
     }
   }
 
-  const res = await fetch("/api/site-media/upload", {
+  const res = await fetchWithTransientRetry("/api/site-media/upload", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -287,13 +367,27 @@ async function postUploadPayload(payload: {
   return (await res.json()) as UploadedSitePhoto;
 }
 
-async function prepareUploadPayload(file: File): Promise<{
+async function computeFileMd5(file: Blob): Promise<string | undefined> {
+  try {
+    const buf = await file.arrayBuffer();
+    return md5Buffer(buf);
+  } catch {
+    return undefined;
+  }
+}
+
+async function prepareUploadPayload(
+  file: File,
+  precomputedHash?: string
+): Promise<{
   filename: string;
   mimeType: string;
   dataUrl: string;
   width: number;
   height: number;
+  originalHash?: string;
 }> {
+  const originalHash = precomputedHash ?? (await computeFileMd5(file));
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -317,6 +411,7 @@ async function prepareUploadPayload(file: File): Promise<{
         dataUrl,
         width,
         height,
+        originalHash,
       };
     }
 
@@ -331,7 +426,14 @@ async function prepareUploadPayload(file: File): Promise<{
     const ctx = canvas.getContext("2d");
     if (!ctx) {
       const dataUrl = await blobToDataUrl(file);
-      return { filename: file.name, mimeType: file.type || "image/jpeg", dataUrl, width, height };
+      return {
+        filename: file.name,
+        mimeType: file.type || "image/jpeg",
+        dataUrl,
+        width,
+        height,
+        originalHash,
+      };
     }
     ctx.drawImage(img, 0, 0, targetW, targetH);
     const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
@@ -341,6 +443,7 @@ async function prepareUploadPayload(file: File): Promise<{
       dataUrl,
       width: targetW,
       height: targetH,
+      originalHash,
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
@@ -362,6 +465,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
   const [isSavingVpsConfig, setIsSavingVpsConfig] = useState(false);
   const [isScanningDuplicates, setIsScanningDuplicates] = useState(false);
   const [isRemovingDuplicates, setIsRemovingDuplicates] = useState(false);
+  const [isVerifyingServing, setIsVerifyingServing] = useState(false);
   const [duplicateScanResult, setDuplicateScanResult] = useState<DuplicateScanResult | null>(null);
   const [needsIdentificationCount, setNeedsIdentificationCount] = useState(0);
   const [driveSyncProgress, setDriveSyncProgress] = useState<{
@@ -372,6 +476,11 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
     total: number;
     synced: number;
   } | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [lastUploadSummary, setLastUploadSummary] = useState<UploadSummary | null>(null);
+  const [failedUploads, setFailedUploads] = useState<FailedUploadItem[]>([]);
+  const [mediaDiagnostics, setMediaDiagnostics] = useState<MediaDiagnostics | null>(null);
+  const [serveCheckResult, setServeCheckResult] = useState<ServeCheckResult | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [storageMode, setStorageMode] = useState<"vps-connected" | "vps-error" | "local-fallback">(
     "local-fallback"
@@ -544,10 +653,69 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
     }
   }, [invalidateStoryCaches]);
 
+  const verifyPhotoServing = useCallback(async (urlOverride?: string): Promise<ServeCheckResult> => {
+    const targetUrl =
+      urlOverride ||
+      uploadedPhotosRef.current.find((p) => p.url)?.url ||
+      null;
+
+    if (!targetUrl) {
+      const empty: ServeCheckResult = {
+        checkedUrl: null,
+        ok: false,
+        status: 0,
+        contentType: null,
+        checkedAt: Date.now(),
+        error: "No saved photo URL available to verify yet.",
+      };
+      setServeCheckResult(empty);
+      return empty;
+    }
+
+    setIsVerifyingServing(true);
+    try {
+      const separator = targetUrl.includes("?") ? "&" : "?";
+      const probeUrl = `${targetUrl}${separator}verify=${Date.now()}`;
+      let res = await fetch(probeUrl, { method: "HEAD", cache: "no-store" }).catch(() => null);
+      if (!res || res.status === 405) {
+        res = await fetch(probeUrl, { method: "GET", cache: "no-store" });
+      }
+      const contentType = res.headers.get("content-type");
+      const ok = Boolean(res.ok && contentType && contentType.toLowerCase().startsWith("image/"));
+      const result: ServeCheckResult = {
+        checkedUrl: targetUrl,
+        ok,
+        status: res.status,
+        contentType,
+        checkedAt: Date.now(),
+        error: ok
+          ? null
+          : !res.ok
+          ? `HTTP ${res.status} when loading ${targetUrl}. Check Nginx /uploads/ proxy routing or PM2 process status.`
+          : `Expected image/* content-type for ${targetUrl}, received ${contentType || "unknown"} (possible SPA index.html fallback).`,
+      };
+      setServeCheckResult(result);
+      return result;
+    } catch (err: any) {
+      const result: ServeCheckResult = {
+        checkedUrl: targetUrl,
+        ok: false,
+        status: 0,
+        contentType: null,
+        checkedAt: Date.now(),
+        error: err?.message || `Failed to reach ${targetUrl}`,
+      };
+      setServeCheckResult(result);
+      return result;
+    } finally {
+      setIsVerifyingServing(false);
+    }
+  }, []);
+
   const refreshSiteMedia = useCallback(async () => {
     try {
       const [mediaRes, backups] = await Promise.all([
-        fetch("/api/site-media"),
+        fetch("/api/site-media", { cache: "no-store" }),
         getAllBackedUpPhotos().catch(() => []),
       ]);
       setBackupCount(backups.length);
@@ -563,6 +731,9 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
       setVpsHost(data.vpsHost ?? null);
       setVpsError(data.vpsError ?? null);
       setNeedsIdentificationCount(Number(data.needsIdentificationCount ?? 0));
+      if (data.diagnostics) {
+        setMediaDiagnostics(data.diagnostics);
+      }
 
       const serverPhotos = Array.isArray(data.uploadedPhotos) ? data.uploadedPhotos : [];
       setUploadedPhotos(serverPhotos);
@@ -579,11 +750,12 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         await restoreBackupsToServer();
       } else {
         void syncServerPhotosToBackup(serverPhotos);
+        void verifyPhotoServing(serverPhotos[0]?.url);
       }
     } catch {
       // fallback cleanly to localStorage state
     }
-  }, [restoreBackupsToServer, syncServerPhotosToBackup]);
+  }, [restoreBackupsToServer, syncServerPhotosToBackup, verifyPhotoServing]);
 
   const identifyAllPhotos = useCallback(
     async (force = false) => {
@@ -1299,52 +1471,215 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
     [accessToken, loadDriveLibrary, selectedFolderId, searchQuery]
   );
 
-  const uploadLocalPhotos = useCallback(
-    async (files: FileList | File[]) => {
-      const fileArray = Array.from(files).filter(
-        (f) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|gif|avif|heic|heif)$/i.test(f.name)
-      );
+  const runBatchUploadFiles = useCallback(
+    async (fileArray: File[]) => {
       if (fileArray.length === 0) {
         throw new Error("Please select image files (JPG, PNG, WebP).");
       }
       setIsUploading(true);
       setDriveError(null);
+      setFailedUploads([]);
       const savedList: UploadedSitePhoto[] = [];
+      const failures: FailedUploadItem[] = [];
+      let skippedCount = 0;
+
       try {
-        for (const file of fileArray) {
-          const payload = await prepareUploadPayload(file);
-          const saved = await postUploadPayload({
-            ...payload,
-            source: "upload",
-          });
-          savedList.push(saved);
-          void savePhotoBackup({
-            id: saved.id,
-            name: saved.name,
-            mimeType: saved.mimeType || file.type || "image/jpeg",
-            width: saved.width,
-            height: saved.height,
-            source: saved.source,
-            driveFileId: saved.driveFileId,
-            url: saved.url,
-            blob: file,
-            savedAt: Date.now(),
-          });
+        setUploadProgress({
+          total: fileArray.length,
+          processed: 0,
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+          currentFilename: "Checking already-saved photos...",
+          phase: "hashing",
+        });
+
+        const hashedItems: Array<{ file: File; hash?: string }> = [];
+        for (let i = 0; i < fileArray.length; i++) {
+          const file = fileArray[i];
+          const hash = await computeFileMd5(file);
+          hashedItems.push({ file, hash });
         }
-        if (savedList.length > 0) {
-          setUploadedPhotos((prev) => {
-            const existingIds = new Set(savedList.map((s) => s.id));
-            return [...savedList, ...prev.filter((p) => !existingIds.has(p.id))];
+
+        let existingHashSet = new Set<string>();
+        const allHashes = hashedItems
+          .map((item) => item.hash)
+          .filter((h): h is string => Boolean(h));
+
+        if (allHashes.length > 0) {
+          try {
+            const checkRes = await fetch("/api/site-media/check-existing", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ hashes: allHashes }),
+            });
+            if (checkRes.ok) {
+              const checkData = await checkRes.json().catch(() => ({}));
+              if (Array.isArray(checkData?.existingHashes)) {
+                existingHashSet = new Set(
+                  checkData.existingHashes.map((h: string) => h.toLowerCase())
+                );
+              }
+            }
+          } catch {
+            // If pre-check fails, proceed cleanly to normal upload
+          }
+        }
+
+        const pendingItems: Array<{ file: File; hash?: string }> = [];
+        for (const item of hashedItems) {
+          if (item.hash && existingHashSet.has(item.hash.toLowerCase())) {
+            skippedCount++;
+          } else {
+            pendingItems.push(item);
+          }
+        }
+
+        let processed = skippedCount;
+        setUploadProgress({
+          total: fileArray.length,
+          processed,
+          uploaded: 0,
+          skipped: skippedCount,
+          failed: 0,
+          currentFilename:
+            pendingItems[0]?.file.name || "All selected photos already saved on server",
+          phase: "uploading",
+        });
+
+        for (let i = 0; i < pendingItems.length; i++) {
+          const { file, hash } = pendingItems[i];
+          setUploadProgress({
+            total: fileArray.length,
+            processed,
+            uploaded: savedList.length,
+            skipped: skippedCount,
+            failed: failures.length,
+            currentFilename: file.name,
+            phase: "uploading",
           });
+
+          try {
+            const payload = await prepareUploadPayload(file, hash);
+            const saved = await postUploadPayload({
+              ...payload,
+              source: "upload",
+            });
+            savedList.push(saved);
+            setUploadedPhotos((prev) => [
+              saved,
+              ...prev.filter((p) => p.id !== saved.id),
+            ]);
+            void savePhotoBackup({
+              id: saved.id,
+              name: saved.name,
+              mimeType: saved.mimeType || file.type || "image/jpeg",
+              width: saved.width,
+              height: saved.height,
+              source: saved.source,
+              driveFileId: saved.driveFileId,
+              url: saved.url,
+              blob: file,
+              savedAt: Date.now(),
+            });
+          } catch (err: any) {
+            failures.push({
+              id: `${file.name}-${file.size}-${i}`,
+              filename: file.name,
+              reason: err?.message || "Upload interrupted",
+              file,
+            });
+          } finally {
+            processed++;
+            setUploadProgress({
+              total: fileArray.length,
+              processed,
+              uploaded: savedList.length,
+              skipped: skippedCount,
+              failed: failures.length,
+              currentFilename: file.name,
+              phase: "uploading",
+            });
+          }
+        }
+
+        setFailedUploads(failures);
+        setLastUploadSummary({
+          total: fileArray.length,
+          uploaded: savedList.length,
+          skipped: skippedCount,
+          failed: failures.length,
+        });
+
+        // Pull authoritative server state (curated AI titles, slots, diagnostics)
+        setUploadProgress({
+          total: fileArray.length,
+          processed: fileArray.length,
+          uploaded: savedList.length,
+          skipped: skippedCount,
+          failed: failures.length,
+          currentFilename: "Verifying image delivery over HTTPS...",
+          phase: "verifying",
+        });
+
+        const freshRes = await fetch("/api/site-media", { cache: "no-store" }).catch(() => null);
+        if (freshRes?.ok) {
+          const freshData = await freshRes.json().catch(() => null);
+          if (freshData) {
+            if (Array.isArray(freshData.uploadedPhotos)) {
+              setUploadedPhotos(freshData.uploadedPhotos);
+            }
+            if (freshData.slotAssignments) {
+              setSlotAssignments(freshData.slotAssignments);
+              try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(freshData.slotAssignments));
+              } catch {
+                // ignore
+              }
+            }
+            if (freshData.diagnostics) {
+              setMediaDiagnostics(freshData.diagnostics);
+            }
+            setNeedsIdentificationCount(Number(freshData.needsIdentificationCount ?? 0));
+          }
+        }
+
+        const verifyTarget = savedList[0]?.url || uploadedPhotosRef.current[0]?.url;
+        if (verifyTarget) {
+          await verifyPhotoServing(verifyTarget);
+        }
+
+        if (savedList.length > 0) {
           invalidateStoryCaches();
         }
         return savedList;
       } finally {
         setIsUploading(false);
+        setUploadProgress(null);
       }
     },
-    [invalidateStoryCaches]
+    [invalidateStoryCaches, verifyPhotoServing]
   );
+
+  const uploadLocalPhotos = useCallback(
+    async (files: FileList | File[]) => {
+      const fileArray = Array.from(files).filter(
+        (f) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|gif|avif|heic|heif)$/i.test(f.name)
+      );
+      return runBatchUploadFiles(fileArray);
+    },
+    [runBatchUploadFiles]
+  );
+
+  const retryFailedUploads = useCallback(async () => {
+    if (failedUploads.length === 0) return [];
+    const retryFiles = failedUploads.map((item) => item.file);
+    return runBatchUploadFiles(retryFiles);
+  }, [failedUploads, runBatchUploadFiles]);
+
+  const clearFailedUploads = useCallback(() => {
+    setFailedUploads([]);
+  }, []);
 
   const importGooglePhotosLink = useCallback(
     async (url: string) => {
@@ -1468,10 +1803,16 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         isSavingVpsConfig,
         isScanningDuplicates,
         isRemovingDuplicates,
+        isVerifyingServing,
         duplicateScanResult,
         needsIdentificationCount,
         driveSyncProgress,
         vpsSyncProgress,
+        uploadProgress,
+        lastUploadSummary,
+        failedUploads,
+        mediaDiagnostics,
+        serveCheckResult,
         driveError,
         storageMode,
         vpsHost,
@@ -1493,6 +1834,7 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         disconnectGoogleDrive,
         refreshPhotos,
         refreshSiteMedia,
+        verifyPhotoServing,
         identifyAllPhotos,
         scanDuplicates,
         removeDuplicates,
@@ -1501,6 +1843,8 @@ export function DriveMediaProvider({ children }: { children: React.ReactNode }) 
         disconnectVpsConfig,
         syncToVps,
         uploadLocalPhotos,
+        retryFailedUploads,
+        clearFailedUploads,
         importGooglePhotosLink,
         deleteUploadedPhoto,
         assignPhotoToSlot,

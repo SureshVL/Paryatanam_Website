@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Image as ImageIcon } from "lucide-react";
 import { fetchDriveImageBlobUrl } from "@/lib/google-drive";
 import { useDriveMedia, type WebsiteImageSlotKey } from "@/lib/drive-media-context";
 
@@ -8,6 +9,14 @@ interface SmartImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   publicUrl?: string;
   thumbnailLink?: string;
   fallbackSrc: string;
+  fallbackMode?: "src" | "hide" | "placeholder";
+  onBroken?: () => void;
+}
+
+function appendRetryParam(url: string, attempt: number): string {
+  if (!url || url.startsWith("data:") || url.startsWith("blob:")) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}retry=${attempt}`;
 }
 
 export function SmartImage({
@@ -16,6 +25,8 @@ export function SmartImage({
   publicUrl,
   thumbnailLink,
   fallbackSrc,
+  fallbackMode = "src",
+  onBroken,
   alt = "",
   className = "",
   ...rest
@@ -30,15 +41,19 @@ export function SmartImage({
     : undefined;
 
   const [driveUrl, setDriveUrl] = useState<string | null>(null);
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+  const [primaryFailed, setPrimaryFailed] = useState(false);
+  const [fallbackFailed, setFallbackFailed] = useState(false);
 
   useEffect(() => {
-    setFailedSrc(null);
-  }, [resolvedPublicUrl, driveUrl]);
+    setRetryCount(0);
+    setPrimaryFailed(false);
+    setFallbackFailed(false);
+  }, [resolvedPublicUrl, driveUrl, fallbackSrc]);
 
   useEffect(() => {
     let active = true;
-    if ((resolvedPublicUrl && failedSrc !== resolvedPublicUrl) || !targetFileId || !accessToken) {
+    if ((resolvedPublicUrl && !primaryFailed) || !targetFileId || !accessToken) {
       setDriveUrl(null);
       return;
     }
@@ -57,7 +72,7 @@ export function SmartImage({
     };
   }, [
     resolvedPublicUrl,
-    failedSrc,
+    primaryFailed,
     targetFileId,
     accessToken,
     matchingPhoto?.mimeType,
@@ -66,18 +81,50 @@ export function SmartImage({
   ]);
 
   const activePrimary =
-    resolvedPublicUrl && resolvedPublicUrl !== failedSrc ? resolvedPublicUrl : null;
-  const activeDrive = driveUrl && driveUrl !== failedSrc ? driveUrl : null;
+    resolvedPublicUrl && !primaryFailed
+      ? retryCount > 0
+        ? appendRetryParam(resolvedPublicUrl, retryCount)
+        : resolvedPublicUrl
+      : null;
+
+  const activeDrive = driveUrl && !primaryFailed ? driveUrl : null;
+  const isUsingFallback = !activePrimary && !activeDrive;
+
+  if ((isUsingFallback && fallbackMode === "hide") || (isUsingFallback && fallbackFailed)) {
+    if (fallbackMode === "hide") {
+      return null;
+    }
+    return (
+      <div
+        role="img"
+        aria-label={alt || "Travel photograph"}
+        className={`flex flex-col items-center justify-center bg-gradient-to-br from-muted via-muted/80 to-secondary/15 p-4 text-center text-muted-foreground ${className}`}
+      >
+        <ImageIcon className="h-6 w-6 opacity-50 mb-1.5" />
+        {alt && <span className="text-xs font-medium line-clamp-2 max-w-[16rem]">{alt}</span>}
+      </div>
+    );
+  }
+
   const srcToRender = activePrimary || activeDrive || fallbackSrc;
 
   return (
     <img
       src={srcToRender}
       alt={alt}
+      referrerPolicy="no-referrer"
       className={className}
       onError={(e) => {
-        if (srcToRender !== fallbackSrc) {
-          setFailedSrc(srcToRender);
+        if (!isUsingFallback && retryCount === 0 && resolvedPublicUrl) {
+          setRetryCount(1);
+        } else if (!isUsingFallback) {
+          setPrimaryFailed(true);
+          if (fallbackMode === "hide") {
+            onBroken?.();
+          }
+        } else {
+          setFallbackFailed(true);
+          onBroken?.();
         }
         rest.onError?.(e);
       }}

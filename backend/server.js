@@ -19,7 +19,9 @@ import {
   deleteSiteMediaUpload,
   detectImageSignature,
   ensureMediaDirs,
+  findExistingMediaHashes,
   getActiveSiteMediaState,
+  getMediaDiagnostics,
   readSiteMediaState,
   saveUploadedSitePhoto,
   updateSiteMediaSlots,
@@ -159,6 +161,7 @@ function assembleChunkUpload(body) {
     "height",
     "driveFileId",
     "googlePhotosUrl",
+    "originalHash",
     "source",
     "identifiedTitle",
     "aiCategory",
@@ -527,10 +530,54 @@ export function registerApiRoutes(app) {
       const needsIdentificationCount = (state.uploadedPhotos || []).filter(
         needsPhotoIdentification
       ).length;
+      res.setHeader("Cache-Control", "no-store");
       res.json({
         ...state,
         needsIdentificationCount,
+        diagnostics: getMediaDiagnostics(state),
       });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.get("/api/site-media/diagnostics", async (_req, res) => {
+    try {
+      const state = await getActiveSiteMediaState({ bypassCache: true });
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        ...getMediaDiagnostics(state),
+        storageMode: state.storageMode || "local-fallback",
+        vpsHost: state.vpsHost ?? null,
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  app.post("/api/site-media/check-existing", async (req, res) => {
+    try {
+      const hashes = Array.isArray(req.body?.hashes) ? req.body.hashes.slice(0, 500) : [];
+      if (isVpsConfigured()) {
+        try {
+          const state = await getActiveSiteMediaState({ bypassCache: true });
+          const known = new Set();
+          for (const p of state.uploadedPhotos || []) {
+            if (p?.contentHash) known.add(String(p.contentHash).toLowerCase());
+            if (p?.originalHash) known.add(String(p.originalHash).toLowerCase());
+          }
+          const matched = hashes
+            .map((h) => String(h || "").trim().toLowerCase())
+            .filter((h) => /^[a-f0-9]{32}$/.test(h) && known.has(h));
+          return res.json({
+            existingHashes: Array.from(new Set(matched)),
+            activePhotoCount: (state.uploadedPhotos || []).length,
+          });
+        } catch {
+          // Fall through to local check
+        }
+      }
+      res.json(findExistingMediaHashes(hashes));
     } catch (error) {
       handleError(res, error);
     }
@@ -654,6 +701,8 @@ export function registerApiRoutes(app) {
         width = 0,
         height = 0,
         driveFileId,
+        googlePhotosUrl,
+        originalHash,
         source = "upload",
       } = req.body ?? {};
 
@@ -683,6 +732,8 @@ export function registerApiRoutes(app) {
             width,
             height,
             driveFileId,
+            googlePhotosUrl,
+            originalHash,
             source,
           });
           return res.status(deduplicated ? 200 : 201).json(photo);
@@ -700,6 +751,8 @@ export function registerApiRoutes(app) {
         width,
         height,
         driveFileId,
+        googlePhotosUrl,
+        originalHash,
         source,
       });
 
@@ -730,6 +783,7 @@ export function registerApiRoutes(app) {
         height = 0,
         driveFileId,
         googlePhotosUrl,
+        originalHash,
         source = "upload",
       } = assembled.meta;
 
@@ -743,6 +797,7 @@ export function registerApiRoutes(app) {
             height,
             driveFileId,
             googlePhotosUrl,
+            originalHash,
             source,
           });
           return res.status(deduplicated ? 200 : 201).json(photo);
@@ -761,6 +816,7 @@ export function registerApiRoutes(app) {
         height,
         driveFileId,
         googlePhotosUrl,
+        originalHash,
         source,
       });
 
@@ -1090,6 +1146,7 @@ export function registerApiRoutes(app) {
         height = 0,
         driveFileId,
         googlePhotosUrl,
+        originalHash,
         source = "upload",
         identifiedTitle,
         aiCategory,
@@ -1123,6 +1180,7 @@ export function registerApiRoutes(app) {
         height,
         driveFileId,
         googlePhotosUrl,
+        originalHash,
         source,
         identifiedTitle,
         aiCategory,
@@ -1158,6 +1216,7 @@ export function registerApiRoutes(app) {
         height = 0,
         driveFileId,
         googlePhotosUrl,
+        originalHash,
         source = "upload",
         identifiedTitle,
         aiCategory,
@@ -1174,6 +1233,7 @@ export function registerApiRoutes(app) {
         height,
         driveFileId,
         googlePhotosUrl,
+        originalHash,
         source,
         identifiedTitle,
         aiCategory,

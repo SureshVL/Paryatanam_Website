@@ -92,10 +92,16 @@ function DrivePhotosPage() {
     isSavingVpsConfig,
     isScanningDuplicates,
     isRemovingDuplicates,
+    isVerifyingServing,
     duplicateScanResult,
     needsIdentificationCount,
     driveSyncProgress,
     vpsSyncProgress,
+    uploadProgress,
+    lastUploadSummary,
+    failedUploads,
+    mediaDiagnostics,
+    serveCheckResult,
     driveError,
     storageMode,
     vpsHost,
@@ -115,6 +121,7 @@ function DrivePhotosPage() {
     disconnectGoogleDrive,
     refreshPhotos,
     refreshSiteMedia,
+    verifyPhotoServing,
     identifyAllPhotos,
     scanDuplicates,
     removeDuplicates,
@@ -123,6 +130,8 @@ function DrivePhotosPage() {
     disconnectVpsConfig,
     syncToVps,
     uploadLocalPhotos,
+    retryFailedUploads,
+    clearFailedUploads,
     importGooglePhotosLink,
     deleteUploadedPhoto,
     assignPhotoToSlot,
@@ -185,6 +194,7 @@ function DrivePhotosPage() {
   const handleFilesSelected = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     setUploadError(null);
+    setStatusMessage(null);
     try {
       const saved = await uploadLocalPhotos(files);
       if (saved.length > 0) {
@@ -210,7 +220,11 @@ function DrivePhotosPage() {
         const allAvailable = [...unifiedSaved, ...photos.filter((p) => !unifiedSaved.some((s) => s.id === p.id))];
         const count = await autoAssignBestHighResPhotos(allAvailable);
         setStatusMessage(
-          `Uploaded ${saved.length} high-res photo(s): matched ${count} entity slot(s) and added the rest to the Hero Marquee.`
+          `Saved ${saved.length} photo(s) to the server, updated ${count} homepage slot(s), and verified live URL delivery.`
+        );
+      } else {
+        setStatusMessage(
+          "Checked all dropped photos: matching files are already saved on this server (0 redundant uploads)."
         );
       }
     } catch (err: any) {
@@ -600,23 +614,103 @@ function DrivePhotosPage() {
               </form>
             )}
 
+            {mediaDiagnostics && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3 text-[11px] tabular-nums">
+                <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                  <span
+                    className={`font-medium ${
+                      mediaDiagnostics.isProduction ? "text-emerald-700" : "text-amber-700"
+                    }`}
+                  >
+                    Runtime: {mediaDiagnostics.isProduction ? "Production" : "Dev Mode (Vite Watch)"}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Storage:{" "}
+                    <strong className="text-foreground">
+                      {mediaDiagnostics.storageKind === "external-persistent"
+                        ? "Persistent External Folder"
+                        : "Project Local Folder"}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Files on disk: <strong className="text-foreground">{mediaDiagnostics.diskFileCount}</strong> /{" "}
+                    {mediaDiagnostics.seedCount || 82} curated
+                  </span>
+                  {serveCheckResult && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={`font-medium ${
+                          serveCheckResult.ok ? "text-emerald-700" : "text-destructive"
+                        }`}
+                      >
+                        HTTPS Delivery:{" "}
+                        {serveCheckResult.ok
+                          ? `Verified (${serveCheckResult.status})`
+                          : `Failed (${serveCheckResult.status || "Network"})`}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {photos.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-[11px]"
+                    disabled={isVerifyingServing}
+                    onClick={() => void verifyPhotoServing()}
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isVerifyingServing ? "animate-spin" : ""}`} />
+                    {isVerifyingServing ? "Checking..." : "Verify Live Image URL"}
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {serveCheckResult && !serveCheckResult.ok && serveCheckResult.checkedUrl && (
+              <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-[11px] text-destructive">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold">Live Photo Delivery Warning</p>
+                  <p>{serveCheckResult.error}</p>
+                  <p className="text-muted-foreground">
+                    Ensure Nginx passes <code>/uploads/site-photos/</code> directly to Node port 3000 without a conflicting static <code>.jpg</code> regex location block, and run PM2 in production mode without <code>--watch</code>.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {mediaDiagnostics && !mediaDiagnostics.isProduction && (
+              <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950">
+                <AlertCircle className="h-3.5 w-3.5 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  Server is currently running in <strong>Development Mode</strong>. On your Hostinger VPS, start with{" "}
+                  <code>npm run build &amp;&amp; pm2 start npm --name paryatanam -- start</code> (without <code>--watch</code>) so uploads never trigger mid-batch restarts.
+                </span>
+              </div>
+            )}
+
             {showVpsGuide && (
               <div className="rounded-lg border border-border bg-background p-4 space-y-4 text-[11px] leading-relaxed text-muted-foreground">
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="font-semibold text-foreground">
-                      Full-App VPS Pull &amp; Deploy (paryatanambharati.com)
+                      Full-App VPS Pull, Persistent Media &amp; Production Deploy (paryatanambharati.com)
                     </p>
                     <span className="text-[11px] text-muted-foreground">
-                      Runtime media writes to Git-ignored site-media.runtime.json
+                      Runtime photos stay safe in /var/www/paryatanam-media
                     </span>
                   </div>
                   <p>
-                    If <code>git pull</code> stops on an older <code>backend/data/site-media.json</code> change, run the one-time reset command below to pull the cleaned 82-photo library, rebuild, and restart:
+                    Run this once on your Hostinger VPS to create the persistent external photo directory (auto-detected by the server), pull the latest build, compile production assets, and start PM2 in non-watch production mode:
                   </p>
                   <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-3 py-2 font-mono text-[11px] text-foreground">
                     <code className="overflow-x-auto whitespace-nowrap">
-                      git checkout -- backend/data/site-media.json &amp;&amp; git pull origin main &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; pm2 restart all
+                      mkdir -p /var/www/paryatanam-media &amp;&amp; git checkout -- backend/data/site-media.json &amp;&amp; git pull origin main &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; (pm2 delete paryatanam 2&gt;/dev/null || true) &amp;&amp; pm2 start npm --name paryatanam -- start --update-env
                     </code>
                     <Button
                       type="button"
@@ -626,7 +720,7 @@ function DrivePhotosPage() {
                       onClick={() =>
                         copyCommand(
                           "unblock",
-                          "git checkout -- backend/data/site-media.json && git pull origin main && npm install && npm run build && pm2 restart all"
+                          "mkdir -p /var/www/paryatanam-media && git checkout -- backend/data/site-media.json && git pull origin main && npm install && npm run build && (pm2 delete paryatanam 2>/dev/null || true) && pm2 start npm --name paryatanam -- start --update-env"
                         )
                       }
                     >
@@ -642,11 +736,11 @@ function DrivePhotosPage() {
                     </Button>
                   </div>
                   <p>
-                    For routine deployments afterward, use the conflict-free update command:
+                    For routine deployments afterward (keeping all 82 uploaded photos untouched in <code>/var/www/paryatanam-media</code>):
                   </p>
                   <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-3 py-2 font-mono text-[11px] text-foreground">
                     <code className="overflow-x-auto whitespace-nowrap">
-                      git pull origin main &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; pm2 restart all
+                      git pull origin main &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; pm2 restart paryatanam --update-env
                     </code>
                     <Button
                       type="button"
@@ -656,7 +750,7 @@ function DrivePhotosPage() {
                       onClick={() =>
                         copyCommand(
                           "routine",
-                          "git pull origin main && npm install && npm run build && pm2 restart all"
+                          "git pull origin main && npm install && npm run build && pm2 restart paryatanam --update-env"
                         )
                       }
                     >
@@ -672,7 +766,7 @@ function DrivePhotosPage() {
                     </Button>
                   </div>
                   <p>
-                    Set <code>VPS_MEDIA_TOKEN</code> in your VPS <code>.env</code> if you want to push photos directly from AI Studio to <code>https://paryatanambharati.com</code>, or drop your photo folder directly on <code>/drive-photos</code> on your live domain—matching photos automatically restore all 82 curated AI names and homepage slots.
+                    Important: Never enable PM2 <code>--watch</code> in production, and verify your Nginx config proxies both <code>/uploads/</code> and <code>/api/</code> to port 3000 before static file rules. Then drop all 82 photos below once—every curated AI title, story, and homepage slot restores automatically.
                   </p>
                 </div>
 
@@ -836,10 +930,102 @@ function DrivePhotosPage() {
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Upload className="h-4 w-4" />
-                {isUploading ? "Uploading & Ranking..." : "Choose Photos to Upload"}
+                {isUploading && uploadProgress
+                  ? `Processing ${uploadProgress.processed} / ${uploadProgress.total}...`
+                  : isUploading
+                  ? "Uploading & Ranking..."
+                  : "Choose Photos to Upload"}
               </Button>
             </div>
           </div>
+
+          {uploadProgress && (
+            <div className="rounded-xl border border-border bg-card p-4 space-y-2.5 text-xs tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">
+                  {uploadProgress.phase === "hashing"
+                    ? "Step 1/3 · Checking for already-saved photos..."
+                    : uploadProgress.phase === "verifying"
+                    ? "Step 3/3 · Verifying live HTTPS image serving..."
+                    : `Step 2/3 · Uploading (${uploadProgress.processed} / ${uploadProgress.total})`}
+                </span>
+                <span className="text-muted-foreground">
+                  Uploaded {uploadProgress.uploaded} · Skipped {uploadProgress.skipped} · Failed {uploadProgress.failed}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className="h-full bg-primary transition-all duration-150"
+                  style={{
+                    width: `${
+                      uploadProgress.total > 0
+                        ? Math.min(100, Math.round((uploadProgress.processed / uploadProgress.total) * 100))
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <p className="truncate text-[11px] text-muted-foreground">
+                Current: {uploadProgress.currentFilename}
+              </p>
+            </div>
+          )}
+
+          {lastUploadSummary && !uploadProgress && (lastUploadSummary.skipped > 0 || lastUploadSummary.uploaded > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground tabular-nums">
+              <span>
+                Last batch: <strong className="text-foreground">{lastUploadSummary.uploaded} uploaded</strong> ·{" "}
+                <strong className="text-foreground">{lastUploadSummary.skipped} skipped</strong> (already on server) ·{" "}
+                <strong className={lastUploadSummary.failed > 0 ? "text-destructive" : "text-foreground"}>
+                  {lastUploadSummary.failed} failed
+                </strong>
+              </span>
+              <span>Total processed: {lastUploadSummary.total}</span>
+            </div>
+          )}
+
+          {failedUploads.length > 0 && !isUploading && (
+            <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-destructive flex items-center gap-1.5">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  {failedUploads.length} photo(s) failed during upload
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={async () => {
+                      setUploadError(null);
+                      try {
+                        const retried = await retryFailedUploads();
+                        if (retried.length > 0) {
+                          await autoAssignBestHighResPhotos();
+                          setStatusMessage(`Retried and saved ${retried.length} photo(s) cleanly.`);
+                        }
+                      } catch (err: any) {
+                        setUploadError(err?.message || "Retry failed.");
+                      }
+                    }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Retry Failed ({failedUploads.length})
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={clearFailedUploads}>
+                    Dismiss
+                  </Button>
+                </div>
+              </div>
+              <ul className="max-h-36 overflow-y-auto space-y-1 text-[11px] text-muted-foreground">
+                {failedUploads.map((item) => (
+                  <li key={item.id} className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-foreground">{item.filename}</span>
+                    <span className="truncate text-destructive">{item.reason}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {uploadError && (
             <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">

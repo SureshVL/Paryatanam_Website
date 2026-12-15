@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   Award,
@@ -209,10 +209,20 @@ function stripFileExt(name: string) {
 function HeroMarquee() {
   const { marqueePhotos } = useDriveMedia();
   const [selectedPhoto, setSelectedPhoto] = useState<UnifiedPhoto | null>(null);
+  const [brokenIds, setBrokenIds] = useState<Set<string>>(() => new Set());
 
-  if (marqueePhotos.length === 0) return null;
+  useEffect(() => {
+    setBrokenIds(new Set());
+  }, [marqueePhotos]);
 
-  const loopedPhotos = [...marqueePhotos, ...marqueePhotos];
+  const visiblePhotos = useMemo(
+    () => marqueePhotos.filter((p) => !brokenIds.has(p.id)),
+    [marqueePhotos, brokenIds]
+  );
+
+  if (visiblePhotos.length === 0) return null;
+
+  const loopedPhotos = [...visiblePhotos, ...visiblePhotos];
 
   return (
     <div className="bg-card border-b border-border pt-10 pb-8">
@@ -221,7 +231,7 @@ function HeroMarquee() {
           <span className="text-overline text-secondary">Real India Showcase</span>
           <span aria-hidden="true" className="text-muted-foreground">·</span>
           <span className="text-muted-foreground tabular-nums">
-            {marqueePhotos.length} authentic high-resolution travel moments
+            {visiblePhotos.length} authentic high-resolution travel moments
           </span>
         </div>
         <Link
@@ -267,8 +277,17 @@ function HeroMarquee() {
                   publicUrl={photo.publicUrl}
                   thumbnailLink={photo.thumbnailLink}
                   fallbackSrc={heroTaj}
+                  fallbackMode="hide"
+                  onBroken={() => {
+                    setBrokenIds((prev) => {
+                      if (prev.has(photo.id)) return prev;
+                      const next = new Set(prev);
+                      next.add(photo.id);
+                      return next;
+                    });
+                  }}
                   alt={title}
-                  loading="lazy"
+                  decoding="async"
                   className={`h-full w-full ${focusClass} transition-transform duration-500 group-hover:scale-105`}
                 />
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent p-3 text-white">

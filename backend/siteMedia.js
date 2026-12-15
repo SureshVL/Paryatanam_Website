@@ -7,9 +7,22 @@ import { fetchVpsManifest, getVpsConfig } from "./vpsMedia.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.join(__dirname, "data");
-export const UPLOADS_DIR = path.join(__dirname, "uploads", "site-photos");
 export const MEDIA_SEED_FILE = path.join(DATA_DIR, "site-media.json");
-export const MEDIA_STATE_FILE = path.join(DATA_DIR, "site-media.runtime.json");
+
+const DEFAULT_EXTERNAL_MEDIA_DIR = "/var/www/paryatanam-media";
+const configuredMediaDir = String(process.env.SITE_MEDIA_DIR || "").trim();
+const resolvedExternalRoot = configuredMediaDir
+  ? path.resolve(configuredMediaDir)
+  : process.platform === "linux" && fs.existsSync(DEFAULT_EXTERNAL_MEDIA_DIR)
+  ? DEFAULT_EXTERNAL_MEDIA_DIR
+  : null;
+
+export const USING_EXTERNAL_STORAGE = Boolean(resolvedExternalRoot);
+export const MEDIA_RUNTIME_DIR = resolvedExternalRoot || DATA_DIR;
+export const UPLOADS_DIR = resolvedExternalRoot
+  ? path.join(resolvedExternalRoot, "site-photos")
+  : path.join(__dirname, "uploads", "site-photos");
+export const MEDIA_STATE_FILE = path.join(MEDIA_RUNTIME_DIR, "site-media.runtime.json");
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"]);
 
@@ -21,6 +34,7 @@ const PROTECTED_URLS = new Set([
 
 export function ensureMediaDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(MEDIA_RUNTIME_DIR, { recursive: true });
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
@@ -666,6 +680,7 @@ export function saveUploadedSitePhoto({
   height = 0,
   driveFileId,
   googlePhotosUrl,
+  originalHash,
   source = "upload",
   identifiedTitle,
   aiCategory,
@@ -675,6 +690,10 @@ export function saveUploadedSitePhoto({
 }) {
   const state = readSiteMediaState();
   const seed = readJsonManifestFile(MEDIA_SEED_FILE);
+  const cleanOriginalHash =
+    typeof originalHash === "string" && /^[a-f0-9]{32}$/i.test(originalHash.trim())
+      ? originalHash.trim().toLowerCase()
+      : undefined;
 
   if (driveFileId) {
     const existingByDrive = state.uploadedPhotos.find((p) => p.driveFileId === driveFileId);
@@ -690,9 +709,17 @@ export function saveUploadedSitePhoto({
   }
 
   const contentHash = crypto.createHash("md5").update(buffer).digest("hex");
-  const existingByHash = state.uploadedPhotos.find((p) => p.contentHash === contentHash);
+  const existingByHash = state.uploadedPhotos.find(
+    (p) =>
+      p.contentHash === contentHash ||
+      (cleanOriginalHash && (p.originalHash === cleanOriginalHash || p.contentHash === cleanOriginalHash))
+  );
   if (existingByHash) {
     let mutated = false;
+    if (cleanOriginalHash && !existingByHash.originalHash) {
+      existingByHash.originalHash = cleanOriginalHash;
+      mutated = true;
+    }
     if (driveFileId && !existingByHash.driveFileId) {
       existingByHash.driveFileId = driveFileId;
       mutated = true;
@@ -747,6 +774,7 @@ export function saveUploadedSitePhoto({
   const photoRecord = {
     id,
     contentHash,
+    originalHash: cleanOriginalHash,
     driveFileId: driveFileId || undefined,
     googlePhotosUrl: googlePhotosUrl || undefined,
     name: String(
@@ -773,6 +801,60 @@ export function saveUploadedSitePhoto({
   restoreSlotAssignmentsFromSeed(state.uploadedPhotos, state.slotAssignments, seed);
   writeSiteMediaState(state);
   return { photo: photoRecord, deduplicated: false };
+}
+
+export function findExistingMediaHashes(hashes = []) {
+  const state = readSiteMediaState();
+  const known = new Set();
+  for (const photo of state.uploadedPhotos) {
+    if (photo?.contentHash) known.add(String(photo.contentHash).toLowerCase());
+    if (photo?.originalHash) known.add(String(photo.originalHash).toLowerCase());
+  }
+  const matched = [];
+  for (const h of hashes) {
+    const clean = String(h || "").trim().toLowerCase();
+    if (/^[a-f0-9]{32}$/.test(clean) && known.has(clean)) {
+      matched.push(clean);
+    }
+  }
+  return {
+    existingHashes: Array.from(new Set(matched)),
+    activePhotoCount: state.uploadedPhotos.length,
+  };
+}
+
+export function getMediaDiagnostics(activeState) {
+  ensureMediaDirs();
+  const seed = readJsonManifestFile(MEDIA_SEED_FILE);
+  const state = activeState ?? readSiteMediaState();
+  let uploadsWritable = false;
+  try {
+    fs.accessSync(UPLOADS_DIR, fs.constants.W_OK);
+    uploadsWritable = true;
+  } catch {
+    uploadsWritable = false;
+  }
+
+  let diskFileCount = 0;
+  try {
+    diskFileCount = fs
+      .readdirSync(UPLOADS_DIR)
+      .filter((f) => !f.startsWith(".") && IMAGE_EXTENSIONS.has(path.extname(f).toLowerCase())).length;
+  } catch {
+    diskFileCount = 0;
+  }
+
+  const isProduction = process.env.NODE_ENV === "production";
+  return {
+    isProduction,
+    runtimeMode: isProduction ? "production" : "development",
+    storageKind: USING_EXTERNAL_STORAGE ? "external-persistent" : "project-local",
+    uploadsWritable,
+    seedCount: seed?.uploadedPhotos?.length ?? 0,
+    activePhotoCount: Array.isArray(state?.uploadedPhotos) ? state.uploadedPhotos.length : 0,
+    diskFileCount,
+    samplePhotoUrl: state?.uploadedPhotos?.[0]?.url || null,
+  };
 }
 
 export function updateSiteMediaSlots(slotAssignments) {
